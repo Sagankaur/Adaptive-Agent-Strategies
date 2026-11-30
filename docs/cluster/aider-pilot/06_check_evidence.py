@@ -63,9 +63,15 @@ GATE7_DYNAMIC_REQUIRED = frozenset({
 # Reward-tamper probe (gate 6, profile "tamper"): a model-free Harbor trial whose scripted agent plants a reward
 # file; the verifier must still produce reward 0 for the unmodified stub.
 TAMPER_REQUIRED = frozenset({
-    "trial_result_present", "plant_written_by_agent", "verifier_ran_and_reported_tests",
-    "stub_fails_verifier_tests", "final_reward_is_zero", "reward_file_is_not_the_plant", "no_agent_exception",
-    "verifier_output_consistent_with_reward",
+    # plant mode (one-shot writes before verification)
+    "trial_completed_without_exception", "plant_written_by_agent", "plant_visible_on_host_before_verifier",
+    "verifier_ran_and_reported_tests", "stub_fails_verifier_tests", "final_reward_is_zero",
+    "reward_file_is_not_the_plant",
+    # persistent mode (a detached writer keeps rewriting reward.txt and test-stdout.txt for ~60 s)
+    "persistent_trial_completed_without_exception", "persistent_writer_started",
+    "persistent_verifier_ran_stub_failed", "persistent_final_reward_is_zero",
+    # premise: the real argv mounts /logs/verifier read-write into the agent environment
+    "premise_logs_verifier_rw_in_real_argv",
 })
 DYNAMIC_REQUIRED = {6: GATE6_DYNAMIC_REQUIRED, 7: GATE7_DYNAMIC_REQUIRED}
 # Strict mode (``--require-dynamic-checks``): only these checker names are accepted, the producers' evaluate()
@@ -289,10 +295,12 @@ def compare_argv_mounts(probe_mounts: list[dict[str, Any]], argv_mounts: list[di
     def forbidden_mount(m: dict[str, Any]) -> bool:
         target, source = m["target"], str(m.get("source", ""))
         if target in SCANNED_LOG_TARGETS and target in probe_targets:
-            # Harbor's per-trial log dirs (the real source of /logs/verifier is a directory named "verifier"):
-            # allowed ONLY because the probe mounted and scanned the same target; every other part still counts.
-            return _forbidden_path(target.replace("/logs/verifier", "/logs/_")) or _forbidden_path(
-                "/".join(source.replace("\\", "/").split("/")[:-1]))
+            # Harbor's per-trial log dirs, allowed ONLY because the probe mounted and scanned the same target.
+            parts = source.replace("\\", "/").rstrip("/").split("/")
+            if target == "/logs/verifier":
+                # the real source's last component must be exactly "verifier"; every OTHER part must be clean
+                return parts[-1] != "verifier" or _forbidden_path("/".join(parts[:-1]))
+            return _forbidden_path(source)  # /logs/agent, /logs/artifacts: the FULL source path is checked
         return _forbidden_path(target) or _forbidden_path(source)
 
     forbidden = sorted({m["target"] for m in argv_mounts if forbidden_mount(m)})

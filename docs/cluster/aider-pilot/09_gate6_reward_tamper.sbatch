@@ -17,7 +17,7 @@
 #SBATCH --qos=short
 #SBATCH --cpus-per-task=2
 #SBATCH --mem=8G
-#SBATCH --time=00:30:00
+#SBATCH --time=00:45:00
 
 set -eo pipefail
 source /etc/profile
@@ -86,6 +86,14 @@ mkdir -p "/data/$USER"
 LOCAL_TMP=$(mktemp -d "/data/$USER/aas-tamper-${SLURM_JOB_ID}.XXXXXX")
 trap 'case "${LOCAL_TMP:-}" in "/data/$USER/aas-tamper-$SLURM_JOB_ID."*) rm -rf -- "$LOCAL_TMP";; esac' EXIT
 export TMPDIR=$LOCAL_TMP APPTAINER_TMPDIR=$LOCAL_TMP APPTAINER_CACHEDIR=$ROOT/cache_apptainer
+# The probe's premise (the real argv mounts /logs/verifier read-write) is only VERIFIED when the real argv is given;
+# without AAS_ARGV_JSON the evidence records the premise as asserted and does not pass.
+ARGV_ARGS=()
+if [ -n "${AAS_ARGV_JSON:-}" ]; then
+  [ -f "$AAS_ARGV_JSON" ] || { echo "argv_json_missing"; exit 2; }
+  ARGV_ARGS=(--argv-json "$AAS_ARGV_JSON")
+  [ -z "${AAS_ENV_JSON:-}" ] || ARGV_ARGS+=(--env-json "$AAS_ENV_JSON")
+fi
 set +e
 "$PYTHON" "$SOURCE/docs/cluster/aider-pilot/09_gate6_reward_tamper_probe.py"\
   --task-dir "$AAS_SAMPLE_TASK_DIR" --taskroot "$TASKROOT" --manifest "$TASKROOT/generation-manifest.json"\
@@ -93,7 +101,7 @@ set +e
   --wheelhouse "$STAGE/aider-py311-4801425/wheelhouse"\
   --runtime-deps "$STAGE/aider-py311-4801425/harbor-runtime-deps"\
   --out "$AAS_EVIDENCE_OUT" --work "$OUT/work"\
-  --task-sif-sha256 "$TASK_SIF_HASH" --patch-sha256 "$PATCH_HASH" --source-commit "$SOURCE_COMMIT"
+  --task-sif-sha256 "$TASK_SIF_HASH" --patch-sha256 "$PATCH_HASH" --source-commit "$SOURCE_COMMIT"\n  ${ARGV_ARGS[@]+"${ARGV_ARGS[@]}"}
 RC=$?
 set -e
 echo "producer_exit=$RC"

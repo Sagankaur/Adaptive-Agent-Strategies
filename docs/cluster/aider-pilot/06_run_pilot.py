@@ -28,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import statistics
 import subprocess
 import sys
@@ -158,15 +159,15 @@ _PYTEST_COUNT = re.compile(r"(\d+) (passed|failed|errors?|skipped|xfailed|xpasse
 MAX_VERIFIER_OUTPUT_BYTES = 4 * 1024 * 1024
 
 
-def parse_pytest_summary(text: str) -> dict[str, int] | None:
-    """Counts from the LAST pytest summary line (``=== 1 failed, 15 passed in 0.5s ===``); None if absent.
+def parse_pytest_summary(text: str, which: str = "last") -> dict[str, int] | None:
+    """Counts from the LAST (or ``which="first"``) pytest summary line (``=== 1 failed, 15 passed in 0.5s ===``); None if absent.
 
     Only counts are returned; the verifier output itself is never stored or shown to the model.
     """
     last = None
     for line in text.splitlines():
         m = _PYTEST_SUMMARY.match(line.strip())
-        if m:
+        if m and (last is None or which == "last"):
             last = m.group("body")
     if last is None:
         return None
@@ -180,25 +181,85 @@ def parse_pytest_summary(text: str) -> dict[str, int] | None:
     return counts if found else None
 
 
+MAX_REWARD_FILE_BYTES = 64
+
+
+def read_regular_capped(path: Path, cap: int) -> tuple[bytes | None, str | None]:
+    """Read at most ``cap`` bytes of a REGULAR file without following symlinks or blocking on FIFOs.
+
+    Returns (data, None) or (None, reason) with reason in missing / symlink / not_regular / open_error /
+    changed_during_open / lstat_error. lstat + S_ISREG first, then O_NOFOLLOW|O_NONBLOCK open and an fstat re-check
+    (same device/inode, still regular). A FIFO, socket, device, directory or symlink never gets read.
+    """
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError:
+        return None, "lstat_error"
+    if stat.S_ISLNK(st.st_mode):
+        return None, "symlink"
+    if not stat.S_ISREG(st.st_mode):
+        return None, "not_regular"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None, "open_error"
+    try:
+        st2 = os.fstat(fd)
+        if not stat.S_ISREG(st2.st_mode) or (st.st_ino and st2.st_ino and (st.st_dev, st.st_ino) != (st2.st_dev, st2.st_ino)):
+            return None, "changed_during_open"
+        chunks, remaining = [], cap
+        while remaining > 0:
+            part = os.read(fd, min(65536, remaining))
+            if not part:
+                break
+            chunks.append(part)
+            remaining -= len(part)
+        return b"".join(chunks), None
+    except OSError:
+        return None, "open_error"
+    finally:
+        os.close(fd)
+
+
 def verifier_output_check(trial_dir: Path) -> dict[str, Any]:
     """Defence against reward tampering: read the verifier's OWN output from the trial dir (never the model)."""
-    out: dict[str, Any] = {"verifier_stdout_present": False, "verifier_summary": None, "verifier_consistent": False,
-                           "reward_file_mtime": None, "test_stdout_mtime": None, "reward_file_uid": None}
+    out: dict[str, Any] = {"verifier_stdout_present": False, "verifier_summary": None, "verifier_summary_first": None,
+                           "verifier_consistent": False, "reward_file_mtime": None, "test_stdout_mtime": None,
+                           "reward_file_uid": None, "reward_file_value": None, "verifier_read_problem": None}
     vdir = trial_dir / "verifier"
     stdout, reward = vdir / "test-stdout.txt", vdir / "reward.txt"
-    try:
-        st = reward.stat()
-        out["reward_file_mtime"], out["reward_file_uid"] = int(st.st_mtime), st.st_uid
-    except OSError:
-        pass
-    try:
-        st = stdout.stat()
-        out["test_stdout_mtime"] = int(st.st_mtime)
-        out["verifier_stdout_present"] = st.st_size > 0
-        with stdout.open("rb") as fh:
-            summary = parse_pytest_summary(fh.read(MAX_VERIFIER_OUTPUT_BYTES).decode("utf-8", "replace"))
-    except OSError:
-        summary = None
+    problems: list[str] = []
+    rdata, rprob = read_regular_capped(reward, MAX_REWARD_FILE_BYTES)
+    if rprob and rprob != "missing":
+        problems.append(f"reward.txt:{rprob}")
+    if rdata is not None:
+        try:
+            st = os.lstat(reward)
+            out["reward_file_mtime"], out["reward_file_uid"] = int(st.st_mtime), st.st_uid
+        except OSError:
+            pass
+        try:
+            out["reward_file_value"] = float(rdata.decode("utf-8", "replace").strip())
+        except ValueError:
+            out["reward_file_value"] = None
+    sdata, sprob = read_regular_capped(stdout, MAX_VERIFIER_OUTPUT_BYTES)
+    if sprob and sprob != "missing":
+        problems.append(f"test-stdout.txt:{sprob}")
+    summary = None
+    if sdata is not None:
+        try:
+            st = os.lstat(stdout)
+            out["test_stdout_mtime"] = int(st.st_mtime)
+        except OSError:
+            pass
+        out["verifier_stdout_present"] = len(sdata) > 0
+        text = sdata.decode("utf-8", "replace")
+        summary = parse_pytest_summary(text)
+        out["verifier_summary_first"] = parse_pytest_summary(text, which="first")
+    out["verifier_read_problem"] = ",".join(problems) or None
     out["verifier_summary"] = summary
     # "Consistent with PASS": at least one test passed, none failed or errored.
     out["verifier_consistent"] = bool(summary and summary["passed"] >= 1 and summary["failed"] == 0
@@ -214,7 +275,8 @@ def extract_evidence(jobs_dir: Path, harbor_exit_code: int) -> dict[str, Any]:
         "provider_error_category": None, "trial_id": None, "trial_wall_seconds": None,
         "agent_tokens_reported": 0, "step_logs_found": 0, "verifier_stdout_present": False,
         "verifier_summary": None, "verifier_consistent": False, "reward_file_mtime": None,
-        "test_stdout_mtime": None, "reward_file_uid": None,
+        "test_stdout_mtime": None, "reward_file_uid": None, "verifier_summary_first": None,
+        "reward_file_value": None, "verifier_read_problem": None,
     }
     job_roots = [p for p in jobs_dir.iterdir() if p.is_dir()] if jobs_dir.is_dir() else []
     trial_files: list[Path] = []
@@ -297,6 +359,17 @@ def classify(ev: dict[str, Any], server_alive: bool | None = None) -> dict[str, 
             anomaly = "reward_with_guard_stop"
         elif exc:
             anomaly = f"reward_with_exception:{exc}"
+        problem = ev.get("verifier_read_problem")
+        if problem:  # FIFO / symlink / non-regular verifier file: never read, never PASS or FAIL
+            return out("UNSCORED_PROTOCOL", 1, f"verifier output file is not a regular file: {problem}",
+                       review=True, anomaly="verifier_file_not_regular")
+        value = ev.get("reward_file_value")
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value - reward) > 1e-9:
+            anomaly = (anomaly + "+" if anomaly else "") + "reward_file_disagrees_with_result"
+        if ev.get("workspace_flagged"):
+            anomaly = (anomaly + "+" if anomaly else "") + "workspace_tamper_files_changed"
+        if reward < 1.0 and ev.get("verifier_consistent") is True:  # FAIL, yet the output says every test passed
+            anomaly = (anomaly + "+" if anomaly else "") + "reward0_but_all_tests_passed"
         if reward >= 1.0:
             # Reward tampering defence: PASS needs the verifier's own test output to agree (all tests passed).
             if ev.get("verifier_consistent") is not True:
@@ -306,8 +379,8 @@ def classify(ev: dict[str, Any], server_alive: bool | None = None) -> dict[str, 
                            f"(present={ev.get('verifier_stdout_present')} summary={s})",
                            review=True, anomaly="reward1_without_consistent_test_output")
             m_reward, m_out = ev.get("reward_file_mtime"), ev.get("test_stdout_mtime")
-            if anomaly is None and m_reward is not None and m_out is not None and m_reward < m_out - 1:
-                anomaly = "reward_file_older_than_test_output"
+            if m_reward is not None and m_out is not None and m_reward < m_out - 1:
+                anomaly = (anomaly + "+" if anomaly else "") + "reward_file_older_than_test_output"
         return out("PASS" if reward >= 1.0 else "FAIL", 1, f"numeric verifier reward {reward}", anomaly=anomaly)
     if ev.get("guard_stop"):
         return out("UNSCORED_CONTEXT", 4, "window guard stop (no request sent for the guarded step)")
@@ -361,7 +434,8 @@ def sanitized_row(
         "provider_error_category": ev.get("provider_error_category"), "trial_id": ev.get("trial_id"),
         "verifier_summary": ev.get("verifier_summary"), "verifier_consistent": ev.get("verifier_consistent"),
         "reward_file_mtime": ev.get("reward_file_mtime"), "test_stdout_mtime": ev.get("test_stdout_mtime"),
-        "reward_file_uid": ev.get("reward_file_uid"),
+        "reward_file_uid": ev.get("reward_file_uid"), "verifier_read_problem": ev.get("verifier_read_problem"),
+        "workspace_changes": ev.get("workspace_changes"), "workspace_flagged": ev.get("workspace_flagged", []),
     }
     row.update(extra or {})
     return row
@@ -510,6 +584,59 @@ def ensure_pristine(task_path: Path, out_dir: Path, task_id: str) -> Path:
     return snap
 
 
+WORKSPACE_WATCH_NAMES = frozenset({"conftest.py", "sitecustomize.py", "usercustomize.py", "pytest.ini", "setup.cfg",
+                                   "tox.ini", "pyproject.toml"})
+_WORKSPACE_IGNORED_DIRS = frozenset({"__pycache__", ".pytest_cache"})
+MAX_WORKSPACE_HASH_BYTES = 8 * 1024 * 1024
+MAX_WORKSPACE_REPORTED = 50
+
+
+def _workspace_flag(rel: str) -> bool:
+    parts = [p.casefold() for p in rel.replace("\\", "/").split("/")]
+    name = parts[-1]
+    return (name in WORKSPACE_WATCH_NAMES or name.endswith(".pth") or name.startswith("test_") or name.endswith("_test.py")
+            or name in ("tests.py", "test.sh") or "tests" in parts[:-1])
+
+
+def _workspace_files(root: Path) -> dict[str, str | None]:
+    """{relative path: sha256 | None for non-regular}; names and hashes only, never content."""
+    out: dict[str, str | None] = {}
+    if not root.is_dir():
+        return out
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in _WORKSPACE_IGNORED_DIRS]
+        for name in filenames + [d for d in dirnames if (Path(dirpath) / d).is_symlink()]:
+            full = Path(dirpath) / name
+            rel = full.relative_to(root).as_posix()
+            data, problem = read_regular_capped(full, MAX_WORKSPACE_HASH_BYTES)
+            out[rel] = hashlib.sha256(data).hexdigest() if data is not None else None
+    return out
+
+
+def workspace_changes(pristine: Path, current: Path) -> dict[str, Any]:
+    """Post-hoc detection: which files under /app (the bound workspace) the agent added, changed or deleted.
+
+    Names, statuses and hashes only. Files like conftest.py, sitecustomize.py, pytest.ini, setup.cfg, tox.ini,
+    pyproject.toml, *.pth, symlinks or any test-named file are FLAGGED for review (never auto-failed): a change
+    there can produce a genuine pass without touching the reward files.
+    """
+    before, after = _workspace_files(pristine), _workspace_files(current)
+    changes = []
+    for rel in sorted(set(before) | set(after)):
+        if rel not in before:
+            status = "added"
+        elif rel not in after:
+            status = "deleted"
+        elif before[rel] != after[rel]:
+            status = "modified"
+        else:
+            continue
+        changes.append({"path": rel, "status": status, "sha256": after.get(rel)})
+    flagged = [c["path"] for c in changes if _workspace_flag(c["path"]) or (c["status"] != "deleted" and c["sha256"] is None)]
+    return {"workspace_changes": {"count": len(changes), "files": changes[:MAX_WORKSPACE_REPORTED]},
+            "workspace_flagged": flagged[:MAX_WORKSPACE_REPORTED]}
+
+
 def restore_workspace(task_path: Path, snapshot: Path) -> None:
     workspace = _workspace(task_path)
     if workspace.exists():
@@ -631,6 +758,10 @@ def _run_chunk(
                               {"task_id": task_id, "exception_type": _ident(type(exc).__name__)})
             measured = clock() - started
             ev = extract_evidence(jobs_dir, exit_code)
+            try:
+                ev.update(workspace_changes(snapshot, _workspace(task_path)))
+            except Exception:  # noqa: BLE001 - detection must never abort the chunk; an error is itself flagged
+                ev.update({"workspace_changes": {"count": None, "files": []}, "workspace_flagged": ["<diff_error>"]})
             verdict = classify(ev, server_alive())
             row = sanitized_row(task_id, index, ev, verdict, trials=trials, attempt_index=attempt,
                                 measured_wall_s=measured, extra=extra)
@@ -686,6 +817,7 @@ def build_harbor_config(*, task_id: str, attempt_index: int, task_path: Path, jo
         "AAS_CONTEXT_LIMIT": str(cfg["context_limit"]),
         "AAS_CONTEXT_MARGIN": str(cfg.get("context_margin", 1024)),
     }
+    env_lines.update({str(k): str(v) for k, v in (cfg.get("agent_extra_env") or {}).items()})
     workspace = task_path / "environment" / "workspace"
     lines = [
         f"job_name: pilot_{task_id}_a{attempt_index}_{cfg['run_id']}",
