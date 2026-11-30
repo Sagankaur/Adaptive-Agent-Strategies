@@ -7,14 +7,18 @@ result by :mod:`evaluation.harbor_results` after Harbor completes grading.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import inspect
 import ipaddress
 import json
 import logging
 import os
 import re
 import time
-from collections.abc import Mapping
+import urllib.error
+import urllib.request
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -123,6 +127,98 @@ class HarborAgentProtocolError(RuntimeError):
     """The model produced an unusable tool call or no action."""
 
 
+SYSTEM_PROMPT_SUFFIX = (
+    "\n\nUse the terminal tool for task work. Never inspect hidden tests, verifier files, "
+    "or reward data. "
+    "Call submit only when finished."
+)
+
+
+def render_system_prompt(strategy: Strategy) -> str:
+    """Exact system prompt sent to the model (hashed by the pilot runner)."""
+    return strategy.render() + SYSTEM_PROMPT_SUFFIX
+
+
+class HarborContextGuardStop(RuntimeError):
+    """Pre-request window guard fired; no request was sent for the step that triggered it.
+
+    Machine-readable outcome: the exception class name ``HarborContextGuardStop``
+    (Harbor persists it as ``exception_type``), a step-log row with action
+    ``context_guard`` and ``context.metadata['aas_outcome'] == 'context_guard'``.
+    A runner maps it to ``UNSCORED_CONTEXT``.
+    """
+
+    def __init__(self, prompt_tokens: int, output_cap: int, margin: int, context_limit: int):
+        super().__init__(
+            f"context guard: prompt={prompt_tokens} cap={output_cap} margin={margin} limit={context_limit}"
+        )
+        self.prompt_tokens = prompt_tokens
+        self.output_cap = output_cap
+        self.margin = margin
+        self.context_limit = context_limit
+
+
+class HarborContextGuardUnavailable(RuntimeError):
+    """The guard is enabled but prompt tokens could not be counted (fail closed)."""
+
+
+PromptTokenCounter = Callable[
+    [Sequence[Mapping[str, Any]], Sequence[Mapping[str, Any]], int], "int | Awaitable[int]"
+]
+
+
+def _post_json(url: str, payload: Mapping[str, Any], timeout_s: float = 30.0) -> tuple[int, Any]:
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout_s) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return exc.code, None
+    except Exception:
+        return 0, None
+
+
+def count_prompt_tokens_via_server(
+    server_root: str,
+    model: str,
+    messages: Sequence[Mapping[str, Any]],
+    tools: Sequence[Mapping[str, Any]],
+    max_output_tokens: int,
+) -> int:
+    """llama.cpp prompt token count: /chat/completions/input_tokens, else /apply-template + /tokenize.
+
+    Raises HarborContextGuardUnavailable if neither route works (the guard fails closed).
+    """
+    root = server_root.rstrip("/")
+    body = {
+        "model": model,
+        "messages": [dict(m) for m in messages],
+        "tools": [dict(t) for t in tools],
+        "max_tokens": max_output_tokens,
+    }
+    status, value = _post_json(root + "/chat/completions/input_tokens", body)
+    if status == 200 and isinstance(value, dict) and isinstance(value.get("input_tokens"), int):
+        return value["input_tokens"]
+    status, rendered = _post_json(
+        root + "/apply-template", {"messages": [dict(m) for m in messages], "tools": [dict(t) for t in tools]}
+    )
+    if status != 200 or not isinstance(rendered, dict) or not isinstance(rendered.get("prompt"), str):
+        raise HarborContextGuardUnavailable("prompt token count unavailable")
+    status, tokenized = _post_json(
+        root + "/tokenize", {"content": rendered["prompt"], "add_special": False, "parse_special": True}
+    )
+    tokens = tokenized.get("tokens") if isinstance(tokenized, dict) else None
+    if status != 200 or not isinstance(tokens, list):
+        raise HarborContextGuardUnavailable("prompt token count unavailable")
+    return len(tokens)
+
+
 def _json_object(arguments: str, *, call_id: str) -> dict[str, Any]:
     try:
         value = json.loads(arguments)
@@ -157,6 +253,23 @@ class HarborStrategyAgent(BaseAgent):
     def _references_hidden_path(command: str) -> bool:
         normalized = command.casefold()
         return any(marker in normalized for marker in _HIDDEN_PATH_MARKERS) or bool(_PATH_TOKEN.search(command))
+
+    def _optional_positive_int(self, key: str, default: int | None = None) -> int | None:
+        raw = self._setting(key)
+        if raw is None or str(raw).strip() == "":
+            return default
+        try:
+            value = int(str(raw).strip())
+        except ValueError as exc:
+            raise HarborAgentConfigurationError(f"{key} must be an integer") from exc
+        if value < 1:
+            raise HarborAgentConfigurationError(f"{key} must be a positive integer")
+        return value
+
+    @property
+    def nudge_count(self) -> int:
+        """Number of "Protocol error" nudges sent in this episode."""
+        return getattr(self, "_nudge_count", 0)
 
     def _command_timeout(self, strategy: Strategy) -> int:
         remaining = strategy.budget.max_wall_s - (time.monotonic() - self._started)
@@ -246,20 +359,69 @@ class HarborStrategyAgent(BaseAgent):
         self._step_index = 0
         self._tokens = 0
         self._verify_cycles = 0
+        self._nudge_count = 0
+        self._outcome = "running"
+        self._output_cap = self._optional_positive_int("AAS_MAX_OUTPUT_TOKENS")
+        self._context_limit = self._optional_positive_int("AAS_CONTEXT_LIMIT")
+        self._context_margin = self._optional_positive_int("AAS_CONTEXT_MARGIN", 1024) or 1024
+        if self._context_limit is not None and self._output_cap is None:
+            raise HarborAgentConfigurationError("AAS_CONTEXT_LIMIT requires AAS_MAX_OUTPUT_TOKENS")
+        self._model_name_for_count = self.model_name or self._setting("AAS_MODEL") or ""
+        if not hasattr(self, "prompt_token_counter"):
+            self.prompt_token_counter: PromptTokenCounter | None = None
         self._started = time.monotonic()
 
+    def _publish_context(self, context: Any) -> None:
+        """Expose counts (never content) on the Harbor context metadata."""
+        if hasattr(context, "n_input_tokens"):
+            context.metadata = {
+                **(context.metadata or {}),
+                "aas_nudge_count": self._nudge_count,
+                "aas_outcome": self._outcome,
+                "aas_output_cap": self._output_cap,
+                "aas_context_limit": self._context_limit,
+            }
+
+    async def _count_prompt_tokens(
+        self, messages: Sequence[Mapping[str, Any]], max_output_tokens: int
+    ) -> int:
+        counter = self.prompt_token_counter
+        if counter is None:
+            root = (self._setting("AAS_MODEL_BASE_URL") or "").rstrip("/")
+            if root.endswith("/v1"):
+                root = root[: -len("/v1")]
+            return await asyncio.to_thread(
+                count_prompt_tokens_via_server,
+                root,
+                self._model_name_for_count,
+                messages,
+                _TOOLS,
+                max_output_tokens,
+            )
+        value = counter(messages, _TOOLS, max_output_tokens)
+        if inspect.isawaitable(value):
+            value = await value
+        return int(value)
+
     async def run(self, instruction: str, environment: Any, context: Any) -> None:
+        try:
+            await self._run_loop(instruction, environment, context)
+            if self._outcome == "running":
+                self._outcome = "limit_reached"
+        except Exception as exc:
+            if self._outcome == "running":
+                self._outcome = f"error:{type(exc).__name__}"
+            raise
+        finally:
+            self._publish_context(context)
+
+    async def _run_loop(self, instruction: str, environment: Any, context: Any) -> None:
         strategy = self._strategy
         model = self._model
         messages: list[dict[str, Any]] = [
             {
                 "role": "system",
-                "content": (
-                    strategy.render()
-                    + "\n\nUse the terminal tool for task work. Never inspect hidden tests, verifier files, "
-                    "or reward data. "
-                    "Call submit only when finished."
-                ),
+                "content": render_system_prompt(strategy),
             },
             {"role": "user", "content": instruction},
         ]
@@ -272,11 +434,35 @@ class HarborStrategyAgent(BaseAgent):
             if elapsed >= strategy.budget.max_wall_s or self._tokens >= strategy.budget.max_tokens:
                 break
             model.timeout_s = min(model.timeout_s, strategy.budget.max_wall_s - elapsed)
+            request_cap = strategy.budget.max_tokens - self._tokens
+            if self._output_cap is not None:
+                request_cap = min(self._output_cap, request_cap)
+            if self._context_limit is not None:
+                prompt_count = await self._count_prompt_tokens(messages, request_cap)
+                if prompt_count + request_cap + self._context_margin >= self._context_limit:
+                    self._outcome = "context_guard"
+                    # Counts only: no messages, commands, reasoning or arguments.
+                    self._write_step(
+                        None,
+                        "context_guard",
+                        None,
+                        "context_guard",
+                        None,
+                        {
+                            "prompt_tokens": prompt_count,
+                            "output_cap": request_cap,
+                            "margin_tokens": self._context_margin,
+                            "context_limit": self._context_limit,
+                        },
+                    )
+                    raise HarborContextGuardStop(
+                        prompt_count, request_cap, self._context_margin, self._context_limit
+                    )
             try:
                 response = await model.complete(
                     messages,
                     tools=_TOOLS,
-                    max_output_tokens=strategy.budget.max_tokens - self._tokens,
+                    max_output_tokens=request_cap,
                 )
             except Exception as exc:
                 self._write_step(None, "model_error", None, f"{type(exc).__name__}: {exc}", None)
@@ -300,6 +486,7 @@ class HarborStrategyAgent(BaseAgent):
                 observation = "Protocol error: return a terminal or submit tool call."
                 self._write_step(response, "invalid", None, observation, None)
                 messages.append({"role": "user", "content": observation})
+                self._nudge_count += 1
                 self._step_index += 1
                 continue
             for call in response.tool_calls:
@@ -338,6 +525,7 @@ class HarborStrategyAgent(BaseAgent):
                             continue
                     self._write_step(response, "submit", call.id, "submitted", 0, args)
                     self._step_index += 1
+                    self._outcome = "submitted"
                     return
                 if call.name != "terminal" or "bash" not in allowed_tools:
                     observation, return_code = "Tool is not allowed by the strategy.", 126

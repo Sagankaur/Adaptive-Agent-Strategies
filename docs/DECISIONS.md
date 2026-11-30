@@ -502,6 +502,14 @@ Runtime preparation job 4870172 passed, but exact-image driver job 4870174 exite
 
 Rohan jobs 4870172 and 4870175 completed successfully. Fourteen hash-pinned Python 3.13 wheels were installed offline; on the exact task SIF, Harbor's UDS health and `environment.exec` passed, the runtime dependency mount was read-only, the workspace path guard passed, and external IP, DNS, and metadata probes were blocked. Captured Apptainer arguments included `--net --network none --writable-tmpfs --containall` and no fakeroot. This is infrastructure evidence only: no task setup, task command, model, agent trial, Oracle, reference solution, or verifier ran, and there is no benchmark score. The current TB2 task scope prohibits model or agent runs on TB2. See the sanitized [runtime preflight record](experiments/TB2-HARBOR-PYTHON313-RUNTIME-PREFLIGHT-2026-11-20.md).
 
+### Entry 31: gpt-oss-20b for the descriptive Aider pilot (researcher decision)
+
+On 2026-11-29 the researcher (Sagandeep Kaur) decided that the pinned local `gpt-oss-20b-MXFP4.gguf` is acceptable for the descriptive fresh Aider Polyglot pilot (protocol: [`experiments/aider-fresh-pilot-protocol-2026-11.md`](experiments/aider-fresh-pilot-protocol-2026-11.md)), and that the model can be switched later. Scope and limits:
+
+- This is the researcher's decision. **No approval from Prof. Abdelrazek is recorded**; Q9 (model choice for the main study) and Entries 23 and 24 remain open, and Prof. Abdelrazek is to be informed in the next project update. If he objects, the pilot does not start.
+- It covers only the descriptive Aider pilot with the fixed S0 minus the visible-test check. It does not choose the main-study model, does not touch TB2 or TB-Pro, and does not clear any other gate in the protocol (Section 5). No job is authorized until the remaining gates pass and N, the seed, the output cap and the lyric rule are frozen.
+- The model stays pinned by SHA-256 as in the protocol; any later switch is a new decision and a new entry.
+
 **To be logged when they happen.**
 
 - The route pilot's GO or NO-GO, and any TB2 re-split (M2).

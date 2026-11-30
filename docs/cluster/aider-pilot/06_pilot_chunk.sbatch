@@ -1,0 +1,301 @@
+#!/bin/bash
+# One chunk of the fresh Aider Polyglot Python pilot (S0, gpt-oss-20b). Protocol:
+# docs/experiments/aider-fresh-pilot-protocol-2026-11.md (gate 9). NOT approved to run until
+# gates 0-8 are recorded (see aider-fresh-pilot-implementation-notes-2026-11.md).
+# Tasks are executed only through Harbor (06_run_pilot.py -> `harbor run`); nothing else
+# runs task code. GPU: there is NO default and no #SBATCH --gpus line. Submit with
+#   sbatch --gpus=<type>:1 06_pilot_chunk.sbatch   and set AAS_GPU_TYPE=<same type>
+# (the v2 context check ran on an L40S, the earlier four-task pilot on rtxp6000; the
+# researcher must choose and record one, and the egress recheck must use the same node type).
+# Required environment (no defaults for frozen or pinned values):
+#   AAS_EXPECTED_SOURCE_COMMIT, AAS_DRAW_JSON, AAS_CHUNK_INDICES, AAS_MAX_OUTPUT_TOKENS, AAS_SEED_ROOT,
+#   AAS_GPU_TYPE, AAS_EXPECTED_DRAW_SHA256, AAS_EXPECTED_POOL_SHA256 (pinned OUTSIDE the draw file),
+#   AAS_EXPECTED_TASK_SIF_SHA256, AAS_EXPECTED_PATCH_SHA256, AAS_EXPECTED_S0_SHA256,
+#   AAS_EXPECTED_MANIFEST_SHA256, AAS_EXPECTED_SYSTEM_PROMPT_SHA256,
+#   AAS_ISOLATION_EVIDENCE (gate 6, JSON kind=dynamic), AAS_EGRESS_EVIDENCE (gate 7, JSON kind=dynamic),
+#   AAS_EVIDENCE_MAX_AGE_HOURS. Evidence files follow schema aas-gate-evidence-v1 and are validated by
+#   06_check_evidence.py against THIS job's own SIF/patch/commit hashes.
+#   AAS_PRIOR_CHUNK_SUMMARY (RESULTS/chunk-summaries/chunk-AAA-BBB.json of chunk k-1, complete=true)
+#     or AAS_FIRST_CHUNK=1 for the first chunk.
+#SBATCH --job-name=aas-aider-pilot-chunk
+#SBATCH --output=/scratch/%u/aider-pilot/fresh/slurm-%j.out
+#SBATCH --error=/scratch/%u/aider-pilot/fresh/slurm-%j.err
+#SBATCH --partition=gpu
+#SBATCH --qos=short
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=64G
+#SBATCH --time=03:00:00
+
+set -eo pipefail
+source /etc/profile
+set -euo pipefail
+log() { echo "[$(date -Is)] $*"; }
+module load apptainer/apptainer
+
+SCR=/scratch/$USER
+ROOT=$SCR/harbor-smoke
+STAGE=$ROOT/egress-probe
+FRESH=$SCR/aider-pilot/fresh
+SOURCE=${AAS_SOURCE:-$FRESH/source}
+TASKROOT=${AAS_TASKROOT:-$FRESH/tasks_no_oracle}
+OUT=$FRESH/runs/${SLURM_JOB_ID}
+# Shared across chunks and resubmissions: final rows, attempts, chunk summaries (resume + stop-rule streak).
+if [ "${AAS_LIFECYCLE:-0}" = 1 ]; then RESULTS=${AAS_LIFECYCLE_RESULTS_DIR:?separate directory for the lifecycle run}; else RESULTS=${AAS_RESULTS_DIR:-$FRESH/results}; fi
+MODEL=$SCR/models/gpt-oss-20b-MXFP4.gguf
+MODEL_ID=/models/gpt-oss-20b-MXFP4.gguf
+SERVER_IMAGE=$SCR/images/llama-server-cuda12-b11515.sif
+TASK_IMAGE=$ROOT/images/aider-python311-buildpack-jammy.sif
+PATCH_FILE=$STAGE/harbor-0.23.0-uds.patch
+BOOTSTRAP=$STAGE/04_aider_harbor_bootstrap.sh
+VENV=$SCR/venvs/harbor-0.23.0
+PYTHON=$VENV/bin/python
+SITE=$VENV/lib/python3.12/site-packages
+PORT=$((30000 + SLURM_JOB_ID % 20000))
+SERVER_PID=
+VRAM_GUARD_PID=
+LOCAL_TMP=
+GPU_ID=${CUDA_VISIBLE_DEVICES%%,*}
+VRAM_CSV=$OUT/vram.csv
+
+mkdir -p "$OUT" "$OUT/bin" "$RESULTS"
+exec > >(tee "$OUT/job.log") 2>&1
+export HARBOR_TELEMETRY=off
+export PYTHONDONTWRITEBYTECODE=1
+
+cleanup() {
+  touch "$OUT/stop-vram-guard" 2>/dev/null || true
+  if [ -n "${VRAM_GUARD_PID:-}" ]; then
+    kill "$VRAM_GUARD_PID" 2>/dev/null || true
+    wait "$VRAM_GUARD_PID" 2>/dev/null || true
+  fi
+  if [ -n "${SERVER_PID:-}" ]; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+  fi
+  case "${LOCAL_TMP:-}" in "/data/$USER/aas-pilot-$SLURM_JOB_ID."*) rm -rf -- "$LOCAL_TMP";; esac
+}
+trap cleanup EXIT
+
+# ---- required inputs and frozen parameters (fail closed; no defaults for frozen values)
+: "${AAS_EXPECTED_SOURCE_COMMIT:?set reviewed source commit}"
+: "${AAS_DRAW_JSON:?set frozen draw JSON}"
+[ "${AAS_LIFECYCLE:-0}" = 1 ] || : "${AAS_CHUNK_INDICES:?set chunk indices}"
+: "${AAS_MAX_OUTPUT_TOKENS:?set frozen output cap}"
+: "${AAS_SEED_ROOT:?set frozen seed root}"
+: "${AAS_EXPECTED_TASK_SIF_SHA256:?}"
+: "${AAS_EXPECTED_PATCH_SHA256:?}"
+: "${AAS_EXPECTED_S0_SHA256:?}"
+: "${AAS_EXPECTED_MANIFEST_SHA256:?}"
+: "${AAS_ISOLATION_EVIDENCE:?gate 6 evidence file}"
+: "${AAS_EGRESS_EVIDENCE:?gate 7 evidence file}"
+: "${AAS_EVIDENCE_MAX_AGE_HOURS:?max evidence age in hours}"
+: "${AAS_GPU_TYPE:?set the GPU type (no default)}"
+: "${AAS_EXPECTED_DRAW_SHA256:?}"
+: "${AAS_EXPECTED_POOL_SHA256:?}"
+: "${AAS_EXPECTED_SYSTEM_PROMPT_SHA256:?}"
+case "$AAS_MAX_OUTPUT_TOKENS$AAS_SEED_ROOT${AAS_CHUNK_INDICES:-}" in *"[TO FREEZE]"*) echo "placeholder_value"; exit 2;; esac
+[[ "$AAS_MAX_OUTPUT_TOKENS" =~ ^[0-9]+$ && "$AAS_SEED_ROOT" =~ ^[0-9]+$ ]] || { echo "non_integer_frozen_value"; exit 2; }
+[ -f "$AAS_ISOLATION_EVIDENCE" ] || { echo "isolation_evidence_missing"; exit 2; }
+[ -f "$AAS_EGRESS_EVIDENCE" ] || { echo "egress_evidence_missing"; exit 2; }
+[ -n "${CUDA_VISIBLE_DEVICES:-}" ] || { echo "no_gpu_allocated_submit_with_gpus"; exit 2; }
+if [ "${AAS_FIRST_CHUNK:-0}" != 1 ]; then
+  [ -n "${AAS_PRIOR_CHUNK_SUMMARY:-}" ] && [ -s "$AAS_PRIOR_CHUNK_SUMMARY" ] || { echo "prior_chunk_summary_missing"; exit 2; }
+  "$PYTHON" -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("complete") is True else 1)' \
+    "$AAS_PRIOR_CHUNK_SUMMARY" || { echo "prior_chunk_not_complete"; exit 2; }
+fi
+
+for required in "$MODEL" "$SERVER_IMAGE" "$TASK_IMAGE" "$AAS_DRAW_JSON" "$TASKROOT/generation-manifest.json" \
+  "$SOURCE/docs/cluster/aider-pilot/06_run_pilot.py" "$SOURCE/docs/cluster/aider-pilot/06_summarize.py" \
+  "$SOURCE/environments/harbor_agent.py" "$SOURCE/llm/async_openai_compatible.py" \
+  "$SOURCE/strategy_schema/defaults.py" "$PATCH_FILE" "$BOOTSTRAP" \
+  "$SITE/harbor/environments/singularity/singularity.py" "$VENV/bin/harbor"; do
+  [ -e "$required" ] || { echo "missing_required_input: $required"; exit 2; }
+done
+[ -x "$PYTHON" ] || { echo "pinned_python_unavailable"; exit 4; }
+
+if find "$TASKROOT" \( -iname .oracle -o -iname solution.enc -o -path '*/solution/solve.sh' -o -path '*/.meta/example*' \) -print -quit | grep -q .; then
+  echo "oracle_or_reference_artifact_detected"; exit 5
+fi
+
+# ---- hash COMPARISONS (model, server SIF, task SIF, UDS patch, manifest) and commit/clean tree
+EXPECTED_MODEL=27cd6c432c7672cb812a92f611cf3ba7bbc35928262bb1e1253ff4ee6ae35901
+EXPECTED_SERVER=dd8110164788b9deb354e06cb984214b2ef8b6b0598c2ef73dd0ab9828957d56
+MODEL_HASH=$(sha256sum "$MODEL" | awk '{print $1}')
+SERVER_HASH=$(sha256sum "$SERVER_IMAGE" | awk '{print $1}')
+TASK_SIF_HASH=$(sha256sum "$TASK_IMAGE" | awk '{print $1}')
+PATCH_HASH=$(sha256sum "$PATCH_FILE" | awk '{print $1}')
+MANIFEST_HASH=$(sha256sum "$TASKROOT/generation-manifest.json" | awk '{print $1}')
+[ "$MODEL_HASH" = "$EXPECTED_MODEL" ] || { echo "model_hash_mismatch"; exit 3; }
+[ "$SERVER_HASH" = "$EXPECTED_SERVER" ] || { echo "server_hash_mismatch"; exit 3; }
+[ "$TASK_SIF_HASH" = "$AAS_EXPECTED_TASK_SIF_SHA256" ] || { echo "task_sif_hash_mismatch"; exit 3; }
+[ "$PATCH_HASH" = "$AAS_EXPECTED_PATCH_SHA256" ] || { echo "uds_patch_hash_mismatch"; exit 3; }
+[ "$MANIFEST_HASH" = "$AAS_EXPECTED_MANIFEST_SHA256" ] || { echo "generation_manifest_hash_mismatch"; exit 3; }
+
+SOURCE_COMMIT=$(git -C "$SOURCE" rev-parse HEAD)
+[ "$SOURCE_COMMIT" = "$AAS_EXPECTED_SOURCE_COMMIT" ] || { echo "source_commit_mismatch"; exit 3; }
+EXPECTED_HARBOR_COMMIT=1e5c5c6db929a10a140d05e606882c671ae20729
+DRAW_HASH=$(sha256sum "$AAS_DRAW_JSON" | awk '{print $1}')
+[ "$DRAW_HASH" = "$AAS_EXPECTED_DRAW_SHA256" ] || { echo "draw_hash_mismatch"; exit 3; }
+SOURCE_STATUS=$(git -C "$SOURCE" status --porcelain=v1)
+[ -z "$SOURCE_STATUS" ] || { echo "source_tree_dirty"; exit 3; }
+CHECKER="$SOURCE/docs/cluster/aider-pilot/06_check_evidence.py"
+[ -f "$CHECKER" ] || { echo "evidence_checker_missing"; exit 2; }
+# Gates 6 and 7: JSON evidence validated against this job's own hashes (fail closed).
+"$PYTHON" "$CHECKER" validate --file "$AAS_ISOLATION_EVIDENCE" --gate 6 --kinds dynamic   --task-sif-sha256 "$TASK_SIF_HASH" --patch-sha256 "$PATCH_HASH" --source-commit "$SOURCE_COMMIT"   --max-age-hours "$AAS_EVIDENCE_MAX_AGE_HOURS" --require-dynamic-checks --job-log-root "$FRESH/gate6" --expected-partition "$SLURM_JOB_PARTITION" --expected-manifest-sha256 "$MANIFEST_HASH" || { echo "isolation_evidence_invalid"; exit 3; }
+"$PYTHON" "$CHECKER" validate --file "$AAS_EGRESS_EVIDENCE" --gate 7 --kinds dynamic   --task-sif-sha256 "$TASK_SIF_HASH" --patch-sha256 "$PATCH_HASH" --source-commit "$SOURCE_COMMIT"   --max-age-hours "$AAS_EVIDENCE_MAX_AGE_HOURS" --require-dynamic-checks --job-log-root "$FRESH/gate7" --expected-partition "$SLURM_JOB_PARTITION" --expected-manifest-sha256 "$MANIFEST_HASH" || { echo "egress_evidence_invalid"; exit 3; }
+RUNNER_HASH=$(sha256sum "$SOURCE/docs/cluster/aider-pilot/06_run_pilot.py" | awk '{print $1}')
+AGENT_HASH=$(sha256sum "$SOURCE/environments/harbor_agent.py" | awk '{print $1}')
+export PYTHONPATH="$SOURCE"
+
+# ---- local scratch (as 02)
+if [ ! -d /data ] || [ ! -w /data ]; then echo "local_data_scratch_unavailable"; exit 4; fi
+mkdir -p "/data/$USER"
+DATA_FREE_KB=$(df -Pk /data | awk 'NR == 2 {print $4}')
+if [ -z "$DATA_FREE_KB" ] || [ "$DATA_FREE_KB" -lt 6291456 ]; then echo "local_data_scratch_below_6GiB"; exit 4; fi
+LOCAL_TMP=$(mktemp -d "/data/$USER/aas-pilot-${SLURM_JOB_ID}.XXXXXX")
+export TMPDIR=$LOCAL_TMP APPTAINER_TMPDIR=$LOCAL_TMP APPTAINER_CACHEDIR=$ROOT/cache_apptainer
+
+source "$VENV/bin/activate"
+log "job=$SLURM_JOB_ID host=$(hostname) source_commit=$SOURCE_COMMIT runner_sha256=$RUNNER_HASH agent_sha256=$AGENT_HASH"
+log "apptainer=$(apptainer --version) harbor=$(harbor --version)"
+log "model_sha256=$MODEL_HASH server_sif_sha256=$SERVER_HASH task_sif_sha256=$TASK_SIF_HASH patch_sha256=$PATCH_HASH manifest_sha256=$MANIFEST_HASH"
+log "chunk_indices=${AAS_CHUNK_INDICES:-lifecycle} max_output_tokens=$AAS_MAX_OUTPUT_TOKENS seed_root=$AAS_SEED_ROOT context=32768"
+nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
+GPU_NAME=$(nvidia-smi --id="${CUDA_VISIBLE_DEVICES%%,*}" --query-gpu=name --format=csv,noheader | head -1)
+echo "gpu_name=$GPU_NAME expected_type=$AAS_GPU_TYPE"
+echo "$GPU_NAME" | tr '[:upper:]' '[:lower:]' | tr -d ' -' | grep -qF "$(echo "$AAS_GPU_TYPE" | tr '[:upper:]' '[:lower:]' | tr -d ' -')" || { echo "gpu_type_mismatch"; exit 3; }
+
+# ---- patched Harbor overlay (UDS patch) and apptainer shim, as 02
+OVERLAY=$OUT/overlay
+mkdir -p "$OVERLAY"
+cp -a "$SITE/harbor" "$OVERLAY/harbor"
+patch --batch --forward -p1 -d "$OVERLAY" < "$PATCH_FILE"
+python -m py_compile "$OVERLAY/harbor/environments/singularity/singularity.py" \
+  "$OVERLAY/harbor/environments/singularity/server.py"
+install -m 755 "$BOOTSTRAP" "$OVERLAY/harbor/environments/singularity/bootstrap.sh"
+cat > "$OUT/bin/singularity" <<SHIM
+#!/bin/bash
+exec "$(command -v apptainer)" "\$@"
+SHIM
+chmod 700 "$OUT/bin/singularity"
+export PATH="$OUT/bin:$PATH"
+export PYTHONPATH="$SOURCE:$OVERLAY"
+
+# ---- S0 strategy: hash COMPARED
+STRATEGY=$OUT/strategy.json
+python - "$STRATEGY" <<'PY'
+import sys
+from pathlib import Path
+from strategy_schema.defaults import s0
+Path(sys.argv[1]).write_text(s0().to_json() + "\n", encoding="utf-8")
+PY
+S0_HASH=$(sha256sum "$STRATEGY" | awk '{print $1}')
+log "strategy_sha256=$S0_HASH"
+[ "$S0_HASH" = "$AAS_EXPECTED_S0_SHA256" ] || { echo "s0_hash_mismatch"; exit 3; }
+
+# Compare draw, pool, manifest (harbor commit, exact task ids) and rendered system prompt with pinned values.
+"$PYTHON" "$SOURCE/docs/cluster/aider-pilot/06_run_pilot.py" verify-inputs   --draw "$AAS_DRAW_JSON" --expected-draw-sha256 "$AAS_EXPECTED_DRAW_SHA256"   --expected-pool-sha256 "$AAS_EXPECTED_POOL_SHA256" --manifest "$TASKROOT/generation-manifest.json"   --expected-harbor-commit "$EXPECTED_HARBOR_COMMIT" --strategy-path "$STRATEGY"   --expected-system-prompt-sha256 "$AAS_EXPECTED_SYSTEM_PROMPT_SHA256" || { echo "input_verification_failed"; exit 3; }
+
+# ---- VRAM guard (copied from 05)
+[ -n "$GPU_ID" ] || { echo "allocated_gpu_id_unavailable"; exit 6; }
+echo "sample_utc,gpu_uuid,used_mib,total_mib,free_mib" > "$VRAM_CSV"
+cat > "$OUT/vram_guard.sh" <<'SH'
+#!/bin/bash
+set -Eeuo pipefail
+guard_failure() {
+  if [ -s "$OUT/server.pid" ]; then kill "$(cat "$OUT/server.pid")" 2>/dev/null || true; fi
+  touch "$OUT/vram-guard-failed" 2>/dev/null || true
+}
+trap guard_failure ERR
+while [ ! -e "$OUT/stop-vram-guard" ]; do
+  if ! row=$(nvidia-smi --id="$GPU_ID" --query-gpu=uuid,memory.used,memory.total \
+      --format=csv,noheader,nounits 2>/dev/null); then
+    [ ! -s "$OUT/server.pid" ] || kill "$(cat "$OUT/server.pid")" 2>/dev/null || true
+    touch "$OUT/vram-guard-failed" 2>/dev/null || true
+    exit 1
+  fi
+  IFS=, read -r uuid used total <<< "$row"
+  uuid=${uuid//[[:space:]]/}
+  used=${used//[[:space:]]/}
+  total=${total//[[:space:]]/}
+  if [[ ! "$used" =~ ^[0-9]+$ || ! "$total" =~ ^[0-9]+$ ]]; then
+    [ ! -s "$OUT/server.pid" ] || kill "$(cat "$OUT/server.pid")" 2>/dev/null || true
+    touch "$OUT/vram-guard-failed" 2>/dev/null || true
+    exit 1
+  fi
+  free=$((total - used))
+  printf '%s,%s,%s,%s,%s\n' "$(date -u +%FT%TZ)" "$uuid" "$used" "$total" "$free" >> "$VRAM_CSV"
+  if [ "$free" -lt 1024 ]; then
+    [ ! -s "$OUT/server.pid" ] || kill "$(cat "$OUT/server.pid")" 2>/dev/null || true
+    touch "$OUT/vram-guard-failed" 2>/dev/null || true
+    exit 1
+  fi
+  sleep 1
+done
+SH
+chmod 700 "$OUT/vram_guard.sh"
+export OUT GPU_ID VRAM_CSV
+"$OUT/vram_guard.sh" &
+VRAM_GUARD_PID=$!
+sleep 2
+[ ! -e "$OUT/vram-guard-failed" ] || { echo "vram_guard_failed_before_server"; exit 6; }
+kill -0 "$VRAM_GUARD_PID" 2>/dev/null || { echo "vram_guard_not_running_before_server"; exit 6; }
+[ "$(wc -l < "$VRAM_CSV")" -ge 2 ] || { echo "vram_guard_no_valid_startup_sample"; exit 6; }
+
+# ---- model server: localhost only, one slot, -c 32768
+log "starting localhost-only model server on port $PORT"
+apptainer exec --nv --containall --bind "$SCR/models:/models:ro" "$SERVER_IMAGE" \
+  env LD_LIBRARY_PATH="/app:/usr/local/cuda/lib64:/.singularity.d/libs" \
+  /app/llama-server -m "$MODEL_ID" --host 127.0.0.1 --port "$PORT" \
+  -c 32768 -np 1 -ngl 999 -t 8 -tb 8 --jinja --metrics --log-disable >/dev/null 2>&1 &
+SERVER_PID=$!
+echo "$SERVER_PID" > "$OUT/server.pid"
+
+READY=0
+for _ in $(seq 1 90); do
+  [ ! -e "$OUT/vram-guard-failed" ] || { echo "vram_headroom_guard_stopped_server"; exit 6; }
+  kill -0 "$VRAM_GUARD_PID" 2>/dev/null || { echo "vram_guard_died_during_startup"; exit 6; }
+  if curl -fsS "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then READY=1; break; fi
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then echo "server_exited_before_health"; exit 5; fi
+  sleep 2
+done
+[ "$READY" = 1 ] || { echo "server_health_timeout"; exit 5; }
+kill -0 "$SERVER_PID" 2>/dev/null || { echo "server_not_alive_after_ready"; exit 5; }
+
+EFFECTIVE_CTX=$(curl -fsS "http://127.0.0.1:$PORT/props" | "$PYTHON" -c 'import json,sys; d=json.load(sys.stdin); print(d["default_generation_settings"]["n_ctx"])' 2>/dev/null || true)
+echo "effective_n_ctx=$EFFECTIVE_CTX"
+[ "$EFFECTIVE_CTX" = "32768" ] || { echo "effective_context_mismatch"; exit 5; }
+# /props field name (model_path or model_alias) is unverified for this llama.cpp build: fail closed if absent.
+PROPS_MODEL=$(curl -fsS "http://127.0.0.1:$PORT/props" | "$PYTHON" -c 'import json,os,sys; d=json.load(sys.stdin); v=d.get("model_path") or d.get("model_alias") or ""; print(os.path.basename(v))' 2>/dev/null || true)
+echo "props_model=$PROPS_MODEL"
+[ "$PROPS_MODEL" = "$(basename "$MODEL_ID")" ] || { echo "props_model_mismatch"; exit 5; }
+kill -0 "$SERVER_PID" 2>/dev/null || { echo "server_not_alive_after_props"; exit 5; }
+
+# ---- the chunk: every task runs inside Harbor only
+if [ "${AAS_LIFECYCLE:-0}" = 1 ]; then MODE_ARGS=(--lifecycle); else MODE_ARGS=(--indices "$AAS_CHUNK_INDICES"); fi
+set +e
+"$PYTHON" "$SOURCE/docs/cluster/aider-pilot/06_run_pilot.py" run \
+  --draw "$AAS_DRAW_JSON" --expected-draw-sha256 "$AAS_EXPECTED_DRAW_SHA256" \
+  --expected-pool-sha256 "$AAS_EXPECTED_POOL_SHA256" --manifest "$TASKROOT/generation-manifest.json" \
+  --expected-harbor-commit "$EXPECTED_HARBOR_COMMIT" --expected-system-prompt-sha256 "$AAS_EXPECTED_SYSTEM_PROMPT_SHA256" \
+  --source-commit "$SOURCE_COMMIT" "${MODE_ARGS[@]}" \
+  --taskroot "$TASKROOT" --out "$RESULTS" \
+  --port "$PORT" --server-pid "$SERVER_PID" --strategy-path "$STRATEGY" \
+  --run-id "aider-fresh-pilot-$SLURM_JOB_ID" --seed-root "$AAS_SEED_ROOT" \
+  --max-output-tokens "$AAS_MAX_OUTPUT_TOKENS" --context-limit 32768 --context-margin 1024 \
+  --model-name "$MODEL_ID" --cache-dir "$ROOT/cache_apptainer" \
+  --wheelhouse "$STAGE/aider-py311-4801425/wheelhouse" \
+  --runtime-deps "$STAGE/aider-py311-4801425/harbor-runtime-deps"
+RUN_RC=$?
+set -e
+echo "$RUN_RC" > "$OUT/runner-exit-code.txt"
+log "runner_exit=$RUN_RC (2 tripwire, 3 infrastructure stop rule, 4 incomplete)"
+
+kill -0 "$VRAM_GUARD_PID" 2>/dev/null || { echo "vram_guard_died_during_run"; RUN_RC=6; }
+touch "$OUT/stop-vram-guard"
+wait "$VRAM_GUARD_PID" || true
+VRAM_GUARD_PID=
+if [ -e "$OUT/vram-guard-failed" ]; then echo "vram_guard_failed_during_run"; RUN_RC=6; fi
+[ "$(wc -l < "$VRAM_CSV")" -ge 2 ] || { echo "vram_guard_samples_missing"; RUN_RC=6; }
+nvidia-smi --query-gpu=memory.used,memory.total --format=csv
+(exit "$RUN_RC")
