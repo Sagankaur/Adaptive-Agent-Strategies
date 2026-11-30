@@ -79,6 +79,17 @@ export PATH="$OUT/bin:$PATH"
 export PYTHONPATH="$SOURCE:$OVERLAY"
 export APPTAINER_CACHEDIR=$ROOT/cache_apptainer
 
+# FINAL evidence: set AAS_ARGV_JSON (real Harbor Apptainer argv of the lifecycle trial, JSON array; optional
+# AAS_ENV_JSON with the recorded environment) so the probe replicates the REAL bind targets. Without it the probe
+# uses the pilot's configured mounts and the evidence stays PROVISIONAL.
+ARGV_ARGS=()
+if [ -n "${AAS_ARGV_JSON:-}" ]; then
+  [ -f "$AAS_ARGV_JSON" ] || { echo "argv_json_missing"; exit 2; }
+  ARGV_ARGS=(--argv-json "$AAS_ARGV_JSON")
+  [ -z "${AAS_ENV_JSON:-}" ] || ARGV_ARGS+=(--env-json "$AAS_ENV_JSON")
+fi
+PROV_ARG=(--allow-provisional)  # configured-mount evidence is provisional by design
+[ "${#ARGV_ARGS[@]}" = 0 ] || PROV_ARG=()
 set +e
 "$PYTHON" "$SOURCE/docs/cluster/aider-pilot/07_gate6_isolation_probe.py"\
   --task-dir "$AAS_SAMPLE_TASK_DIR" --taskroot "$TASKROOT" --manifest "$TASKROOT/generation-manifest.json"\
@@ -86,7 +97,8 @@ set +e
   --wheelhouse "$STAGE/aider-py311-4801425/wheelhouse"\
   --runtime-deps "$STAGE/aider-py311-4801425/harbor-runtime-deps"\
   --out "$AAS_EVIDENCE_OUT" --work "$OUT/work"\
-  --task-sif-sha256 "$TASK_SIF_HASH" --patch-sha256 "$PATCH_HASH" --source-commit "$SOURCE_COMMIT"
+  --task-sif-sha256 "$TASK_SIF_HASH" --patch-sha256 "$PATCH_HASH" --source-commit "$SOURCE_COMMIT"\
+  ${ARGV_ARGS[@]+"${ARGV_ARGS[@]}"}
 RC=$?
 set -e
 echo "producer_exit=$RC"
@@ -96,5 +108,5 @@ echo "producer_exit=$RC"
 "$PYTHON" "$SOURCE/docs/cluster/aider-pilot/06_check_evidence.py" validate --file "$AAS_EVIDENCE_OUT" --gate 6\
   --kinds dynamic --task-sif-sha256 "$TASK_SIF_HASH" --patch-sha256 "$PATCH_HASH" --source-commit "$SOURCE_COMMIT"\
   --max-age-hours 1 --require-dynamic-checks --expected-partition "$SLURM_JOB_PARTITION"\
-  --expected-manifest-sha256 "$MANIFEST_HASH" --allow-provisional || { echo "gate6_evidence_invalid"; exit 3; }
+  --expected-manifest-sha256 "$MANIFEST_HASH" ${PROV_ARG[@]+"${PROV_ARG[@]}"} || { echo "gate6_evidence_invalid"; exit 3; }
 echo "gate6_evidence_ok $AAS_EVIDENCE_OUT"

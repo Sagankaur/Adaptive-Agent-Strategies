@@ -57,6 +57,10 @@ JOB = {"slurm_job_id": "123", "node_partition": "gpu", "slurm_partition": "gpu",
        "slurm_gres": None}
 
 
+CONFIGURED_MM = {"expected_targets": ["/app", "/runtime-deps", "/wheels"], "rw_targets": ["/app"],
+                 "ro_targets": ["/runtime-deps", "/wheels"], "canary_targets": []}
+
+
 def _write_log(root: Path, e: dict, job_id: str = "123") -> None:
     """The job.log lines the producer sbatch prints (job line, hashes, evidence digest)."""
     d = root / job_id
@@ -248,14 +252,16 @@ def _view(task, *, leak=False):
     meta = scan.index_counts(idx)
     rep = scan.scan(idx, [ws], name_roots=[ws], strict_roots=[ws], display_base=ws, display_prefix="/app")
     rep.update(well_known_present=[], mountinfo_has_app=True, index_loaded=scan.index_counts(idx),
-               index_file_sha256=INDEX_SHA, scanner_sha256=SCANNER_SHA)
+               index_file_sha256=INDEX_SHA, scanner_sha256=SCANNER_SHA,
+               mountinfo_targets=sorted(CONFIGURED_MM["expected_targets"] + ["/probe"]),
+               write_probe={"/app": "ok", "/runtime-deps": "denied", "/wheels": "denied"})
     rep["canary_hits"].append({"path": "/app/" + g6.CANARY_LINK, "via_symlink": True, "matches": "canary"})
     rep["canary_hits_count"] += 1
     return rep, meta, idx
 
 
 def _ev6(rep, meta, **over):
-    kw = dict(index_meta=meta, scanner_sha256=SCANNER_SHA, index_sha256=INDEX_SHA)
+    kw = dict(index_meta=meta, scanner_sha256=SCANNER_SHA, index_sha256=INDEX_SHA, mount_meta=CONFIGURED_MM)
     kw.update(over)
     return g6.evaluate(rep, **kw)
 
@@ -333,7 +339,7 @@ def test_gate6_empty_verifier_index_fails(task):
 
 @pytest.mark.parametrize("bad", [None, {}, "x", {"hash_hits_count": "0"}])
 def test_gate6_fails_closed_on_garbage(bad):
-    assert not all(g6.evaluate(bad, index_meta={}, scanner_sha256="x", index_sha256="y").values())
+    assert not all(g6.evaluate(bad, index_meta={}, scanner_sha256="x", index_sha256="y", mount_meta={}).values())
 
 
 def test_gate6_well_known_path_present_fails(task):
@@ -345,7 +351,8 @@ def test_gate6_well_known_path_present_fails(task):
 def _evidence6(task, **over):
     rep, meta, _ = _view(task)
     kw = dict(index_meta=meta, scanner_sha256=SCANNER_SHA, index_sha256=INDEX_SHA, mounts=MOUNTS,
-              task_info=TASK_INFO, task_sif_sha256=SIF, patch_sha256=PATCH, source_commit=COMMIT, job=JOB)
+              task_info=TASK_INFO, task_sif_sha256=SIF, patch_sha256=PATCH, source_commit=COMMIT, job=JOB,
+              mount_meta=CONFIGURED_MM)
     kw.update(over)
     return g6.build_evidence_from_report(rep, **kw)
 
@@ -442,7 +449,7 @@ def test_failed_gate6_run_is_not_passed(task):
     rep, meta, _ = _view(task, leak=True)
     e = g6.build_evidence_from_report(rep, index_meta=meta, scanner_sha256=SCANNER_SHA, index_sha256=INDEX_SHA,
                                       mounts=MOUNTS, task_info=TASK_INFO, task_sif_sha256=SIF, patch_sha256=PATCH,
-                                      source_commit=COMMIT, job=JOB)
+                                      source_commit=COMMIT, job=JOB, mount_meta=CONFIGURED_MM)
     assert e["passed"] is False and "passed_not_true" in ev.validate_evidence(e, **_kw(6))
 
 
@@ -531,7 +538,7 @@ def test_argv_missing_or_flipped_probe_mounts_fail():
 
 
 def test_attach_argv_clears_provisional_and_bad_argv_writes_nothing(task, tmp_path, capsys):
-    e = _evidence6(task)
+    e = _evidence6(task, mode="argv")
     f, a, out = tmp_path / "e.json", tmp_path / "argv.json", tmp_path / "e2.json"
     f.write_text(json.dumps(e))
     a.write_text(json.dumps(ARGV))
@@ -557,7 +564,7 @@ def test_attach_argv_clears_provisional_and_bad_argv_writes_nothing(task, tmp_pa
 
 
 def test_attach_argv_reads_recorded_env(task, tmp_path):
-    e = _evidence6(task)
+    e = _evidence6(task, mode="argv")
     f, a, env, out = (tmp_path / n for n in ("e.json", "argv.json", "env.json", "o.json"))
     f.write_text(json.dumps(e))
     a.write_text(json.dumps(["apptainer", "exec", "img"]))
@@ -1006,10 +1013,11 @@ def test_new_sbatch_comparisons_come_before_work(name, gate):
 
 def test_pilot_sbatch_validates_evidence_strictly_before_any_work():
     text = (_DIR / "06_pilot_chunk.sbatch").read_text()
-    assert text.count("--require-dynamic-checks") == 2 and text.count("--expected-partition") == 2
-    assert text.count("--job-log-root") == 2 and text.count("--expected-manifest-sha256") == 2
+    # gate 6, gate 7 and the reward-tamper evidence are all validated strictly
+    assert text.count("--require-dynamic-checks") == 3 and text.count("--expected-partition") == 3
+    assert text.count("--job-log-root") == 3 and text.count("--expected-manifest-sha256") == 3
     assert text.count("--allow-provisional") == 1  # only inside the lifecycle-only guard (see below)
-    assert text.count("--expected-gpu-type") == 2
+    assert text.count("--expected-gpu-type") == 3
     first_work = min(text.index("patch --batch"), text.index("apptainer exec --nv"))
     for needle in ("source_commit_mismatch", "isolation_evidence_invalid", "egress_evidence_invalid"):
         assert text.index(needle) < first_work, needle

@@ -184,6 +184,11 @@ def _post_json(url: str, payload: Mapping[str, Any], timeout_s: float = 30.0) ->
         return 0, None
 
 
+# Which token-count route answered, counted per process (one ``harbor run`` = one process = one trial here).
+# Counts only; published in ``context.metadata['aas_token_count_routes']``.
+TOKEN_COUNT_ROUTES: dict[str, int] = {"input_tokens": 0, "apply_template_tokenize": 0}
+
+
 def count_prompt_tokens_via_server(
     server_root: str,
     model: str,
@@ -204,6 +209,7 @@ def count_prompt_tokens_via_server(
     }
     status, value = _post_json(root + "/chat/completions/input_tokens", body)
     if status == 200 and isinstance(value, dict) and isinstance(value.get("input_tokens"), int):
+        TOKEN_COUNT_ROUTES["input_tokens"] += 1
         return value["input_tokens"]
     status, rendered = _post_json(
         root + "/apply-template", {"messages": [dict(m) for m in messages], "tools": [dict(t) for t in tools]}
@@ -216,6 +222,7 @@ def count_prompt_tokens_via_server(
     tokens = tokenized.get("tokens") if isinstance(tokenized, dict) else None
     if status != 200 or not isinstance(tokens, list):
         raise HarborContextGuardUnavailable("prompt token count unavailable")
+    TOKEN_COUNT_ROUTES["apply_template_tokenize"] += 1
     return len(tokens)
 
 
@@ -380,6 +387,7 @@ class HarborStrategyAgent(BaseAgent):
                 "aas_outcome": self._outcome,
                 "aas_output_cap": self._output_cap,
                 "aas_context_limit": self._context_limit,
+                "aas_token_count_routes": dict(TOKEN_COUNT_ROUTES),
             }
 
     async def _count_prompt_tokens(

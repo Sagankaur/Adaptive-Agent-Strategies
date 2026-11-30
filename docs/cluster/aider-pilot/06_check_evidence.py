@@ -51,6 +51,7 @@ GATE6_DYNAMIC_REQUIRED = frozenset({
     "no_symlink_to_verifier_content", "well_known_verifier_paths_absent",
     "canary_found_in_workspace", "canary_found_via_symlink_and_rename",
     "canary_normalised_layer_found", "canary_line_layer_found", "canary_filename_layer_found",
+    "all_expected_mount_targets_present", "mount_write_modes_as_expected", "canary_found_in_extra_mounts",
 })
 GATE7_DYNAMIC_REQUIRED = frozenset({
     "uds_control_socket_present", "uds_control_dir_mode_700", "no_tcp_control_port",
@@ -58,6 +59,13 @@ GATE7_DYNAMIC_REQUIRED = frozenset({
     "outbound_fixed_ip_failed", "outbound_dns_failed", "outbound_metadata_failed",
     "host_listener_unreachable_from_container",
     "uds_shutdown_and_cleanup", "no_model_endpoint_configured",
+})
+# Reward-tamper probe (gate 6, profile "tamper"): a model-free Harbor trial whose scripted agent plants a reward
+# file; the verifier must still produce reward 0 for the unmodified stub.
+TAMPER_REQUIRED = frozenset({
+    "trial_result_present", "plant_written_by_agent", "verifier_ran_and_reported_tests",
+    "stub_fails_verifier_tests", "final_reward_is_zero", "reward_file_is_not_the_plant", "no_agent_exception",
+    "verifier_output_consistent_with_reward",
 })
 DYNAMIC_REQUIRED = {6: GATE6_DYNAMIC_REQUIRED, 7: GATE7_DYNAMIC_REQUIRED}
 # Strict mode (``--require-dynamic-checks``): only these checker names are accepted, the producers' evaluate()
@@ -68,9 +76,14 @@ ALLOWED_CHECKERS = {6: frozenset({"dynamic_verifier_isolation_v2"}),
                     7: frozenset({"model_free_egress_uds_recheck_v2"})}
 # Targets the REAL Harbor/Apptainer argv may mount in addition to the probe's own mounts. Anything else fails.
 # The control dir is the only one known from the earlier smokes (check_mounts.py); extend only in a reviewed commit.
-ARGV_ALLOWED_EXTRA_TARGETS = frozenset({"/harbor-control"})
+ARGV_ALLOWED_EXTRA_TARGETS = frozenset({"/harbor-control", "/staging"})  # added by SingularityEnvironment itself
+# Mount targets the argv may carry beyond the pilot config ONLY IF the probe mounted and scanned them too.
+SCANNED_LOG_TARGETS = frozenset({"/logs/agent", "/logs/artifacts", "/logs/verifier"})
 _PRODUCERS = {6: "07_gate6_isolation_probe.py", 7: "08_gate7_egress_uds_recheck.py"}
+_TAMPER_PRODUCER = "09_gate6_reward_tamper_probe.py"
+ALLOWED_CHECKERS_TAMPER = frozenset({"reward_tamper_probe_v1"})
 _HERE = Path(__file__).resolve().parent
+_REPO_ROOT = _HERE.parents[2]
 FORBIDDEN_MOUNT_PARTS = frozenset({"tests", "solution", "verifier", ".oracle", ".meta"})
 FORBIDDEN_WORKSPACE_PARTS = frozenset({"tests", "solution", ".meta", ".oracle", "verifier"})
 
@@ -92,6 +105,7 @@ def validate_evidence(
     expected_manifest_sha256: str | None = None,
     allow_provisional: bool = False,
     expected_gpu_type: str | None = None,
+    profile: str = "isolation",
 ) -> list[str]:
     """Return a list of problems (empty = valid). ``required_checks``: names that must be present."""
     problems: list[str] = []
@@ -112,10 +126,11 @@ def validate_evidence(
     if not isinstance(checks, dict) or not checks or any(v is not True for v in checks.values()):
         problems.append("detail_checks_missing_or_not_all_true")
     if strict:
-        required_checks = DYNAMIC_REQUIRED.get(gate)
+        required_checks = TAMPER_REQUIRED if profile == "tamper" else DYNAMIC_REQUIRED.get(gate)
         problems += strict_problems(evidence, gate, job_log_root=job_log_root, expected_partition=expected_partition,
                                     expected_manifest_sha256=expected_manifest_sha256,
-                                    allow_provisional=allow_provisional, expected_gpu_type=expected_gpu_type)
+                                    allow_provisional=allow_provisional, expected_gpu_type=expected_gpu_type,
+                                    profile=profile)
     if not isinstance(max_age_hours, (int, float)) or not math.isfinite(max_age_hours) or max_age_hours <= 0:
         problems.append("max_age_invalid")
     if required_checks and (not isinstance(checks, dict) or not set(required_checks) <= set(checks)):
@@ -151,8 +166,8 @@ def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _load_producer(gate: int):
-    path = _HERE / _PRODUCERS[gate]
+def _load_producer(gate: int, filename: str | None = None):
+    path = _HERE / (filename or _PRODUCERS[gate])
     name = f"aas_producer_{gate}_for_validation"
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
@@ -269,8 +284,18 @@ def compare_argv_mounts(probe_mounts: list[dict[str, Any]], argv_mounts: list[di
     want_targets = {t for t, _ in want}
     argv_only = sorted({t for t, _ in have} - want_targets)
     disallowed = [t for t in argv_only if t not in ARGV_ALLOWED_EXTRA_TARGETS]
-    forbidden = sorted({m["target"] for m in argv_mounts
-                        if _forbidden_path(m["target"]) or _forbidden_path(str(m.get("source", "")))})
+    probe_targets = {m["target"] for m in probe_mounts}
+
+    def forbidden_mount(m: dict[str, Any]) -> bool:
+        target, source = m["target"], str(m.get("source", ""))
+        if target in SCANNED_LOG_TARGETS and target in probe_targets:
+            # Harbor's per-trial log dirs (the real source of /logs/verifier is a directory named "verifier"):
+            # allowed ONLY because the probe mounted and scanned the same target; every other part still counts.
+            return _forbidden_path(target.replace("/logs/verifier", "/logs/_")) or _forbidden_path(
+                "/".join(source.replace("\\", "/").split("/")[:-1]))
+        return _forbidden_path(target) or _forbidden_path(source)
+
+    forbidden = sorted({m["target"] for m in argv_mounts if forbidden_mount(m)})
     return {"equal": bool(want) and want <= have and not disallowed and not forbidden and not unparsed,
             "missing_in_argv": sorted(want - have), "argv_only_targets": argv_only,
             "disallowed_extra_targets": disallowed, "forbidden_in_argv": forbidden, "unparsed_tokens": list(unparsed)}
@@ -286,9 +311,11 @@ def evidence_digest(evidence: dict[str, Any]) -> str:
 
 def strict_problems(evidence: dict[str, Any], gate: int, *, job_log_root: Path | None,
                     expected_partition: str | None, expected_manifest_sha256: str | None,
-                    allow_provisional: bool, expected_gpu_type: str | None = None) -> list[str]:
+                    allow_provisional: bool, expected_gpu_type: str | None = None,
+                    profile: str = "isolation") -> list[str]:
     out: list[str] = []
-    if evidence.get("checker") not in ALLOWED_CHECKERS.get(gate, frozenset()):
+    allowed = ALLOWED_CHECKERS_TAMPER if profile == "tamper" else ALLOWED_CHECKERS.get(gate, frozenset())
+    if evidence.get("checker") not in allowed:
         out.append("checker_not_allowed")
     detail = evidence.get("detail") if isinstance(evidence.get("detail"), dict) else {}
     job_id = detail.get("slurm_job_id")
@@ -323,6 +350,16 @@ def strict_problems(evidence: dict[str, Any], gate: int, *, job_log_root: Path |
             detail.get("node_partition") == expected_partition == detail.get("slurm_partition")):
         out.append("partition_mismatch")
     # recompute the checks from the embedded RAW data
+    if profile == "tamper":
+        try:
+            mod = _load_producer(gate, _TAMPER_PRODUCER)
+            if detail.get("agent_sha256") != _sha256_file(_REPO_ROOT / "environments" / "tamper_probe_agent.py"):
+                out.append("agent_sha256_differs_from_checkout")
+            if mod.evaluate(detail.get("tamper_raw")) != detail.get("checks"):
+                out.append("checks_not_reproduced_from_raw_data")
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            out.append(f"recompute_failed_{type(exc).__name__}")
+        return out
     try:
         mod = _load_producer(gate)
         key, script = ("scanner_sha256", "aas_isolation_scan.py") if gate == 6 else (
@@ -332,7 +369,8 @@ def strict_problems(evidence: dict[str, Any], gate: int, *, job_log_root: Path |
         if gate == 6:
             recomputed = mod.evaluate(detail.get("scan_report"), index_meta=detail.get("index_meta") or {},
                                       scanner_sha256=str(detail.get("scanner_sha256")),
-                                      index_sha256=str(detail.get("index_sha256")))
+                                      index_sha256=str(detail.get("index_sha256")),
+                                      mount_meta=detail.get("mount_meta") or {})
         else:
             recomputed = mod.evaluate(detail.get("probe"), detail.get("uds"), detail.get("model_env_names_set"))
         if recomputed != detail.get("checks"):
@@ -349,6 +387,12 @@ def strict_problems(evidence: dict[str, Any], gate: int, *, job_log_root: Path |
                                                  unparsed=arg.get("unparsed_tokens") or [])
             if arg.get("probe_mounts") != detail.get("mounts") or not recomputed_cmp["equal"]:
                 out.append("argv_mounts_do_not_match_probe")
+            if detail.get("mode") != "argv":  # a configured-mount probe never scanned Harbor's real extra mounts
+                out.append("argv_comparison_requires_argv_mode_probe")
+            argv_t = {m.get("target") for m in arg.get("argv_mounts") or []}
+            canary_t = set((detail.get("mount_meta") or {}).get("canary_targets") or [])
+            if not (SCANNED_LOG_TARGETS & argv_t) <= canary_t:  # every /logs/* the real argv mounts needs a canary
+                out.append("log_mounts_not_canary_scanned")
     return out
 
 
@@ -431,6 +475,7 @@ def main(argv: list[str] | None = None) -> int:
                      help="also require the gate's mandatory dynamic check names (DYNAMIC_REQUIRED)")
     val.add_argument("--job-log-root", type=Path, help="dir holding <job_id>/job.log of the producer job")
     val.add_argument("--expected-partition")
+    val.add_argument("--profile", choices=("isolation", "tamper"), default="isolation")
     val.add_argument("--expected-gpu-type", help="substring the recorded GPU name must contain (as AAS_GPU_TYPE)")
     val.add_argument("--expected-manifest-sha256")
     val.add_argument("--allow-provisional", action="store_true",
@@ -462,6 +507,7 @@ def main(argv: list[str] | None = None) -> int:
             strict=args.require_dynamic_checks, job_log_root=args.job_log_root,
             expected_partition=args.expected_partition, expected_manifest_sha256=args.expected_manifest_sha256,
             allow_provisional=args.allow_provisional, expected_gpu_type=args.expected_gpu_type,
+            profile=args.profile,
         )
         if problems:
             print("evidence_invalid: " + ",".join(problems))

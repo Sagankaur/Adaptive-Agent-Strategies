@@ -9,7 +9,7 @@ TEXT = (Path(__file__).resolve().parents[1] / "docs" / "cluster" / "aider-pilot"
 
 def test_lf_endings_and_time_limit():
     assert b"\r" not in TEXT
-    assert b"#SBATCH --time=03:00:00" in TEXT
+    assert b"#SBATCH --time=02:00:00" in TEXT
 
 
 def test_context_and_comparisons_present():

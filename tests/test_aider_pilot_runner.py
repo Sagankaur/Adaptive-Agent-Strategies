@@ -43,7 +43,7 @@ def _step(action, seed=1, **extra):
     return row
 
 
-def make_job(jobs_dir: Path, *, steps, reward=None, exc=None, exc_msg="", with_trial=True):
+def make_job(jobs_dir: Path, *, steps, reward=None, exc=None, exc_msg="", with_trial=True, verifier_stdout=None):
     """Write a fake Harbor job layout. Contains deliberately secret-looking text to test sanitation."""
     job = jobs_dir / "job-1"
     job.mkdir(parents=True)
@@ -58,6 +58,14 @@ def make_job(jobs_dir: Path, *, steps, reward=None, exc=None, exc_msg="", with_t
     if exc:
         trial["exception_info"] = {"exception_type": exc, "exception_message": exc_msg}
     (trial_dir / "result.json").write_text(json.dumps(trial))
+    if reward is not None and verifier_stdout != "ABSENT":
+        # Real layout (cluster lifecycle trial): <trial>/verifier/{reward.txt,test-stdout.txt}; default text is
+        # consistent with the reward. Pass verifier_stdout="ABSENT" or custom text to test the tamper defence.
+        (trial_dir / "verifier").mkdir()
+        (trial_dir / "verifier" / "reward.txt").write_text(f"{reward}" + chr(10))
+        default = ("=========================== 15 passed in 0.12s ===========================" + chr(10) if reward >= 1.0 else
+                   "========================= 1 failed, 15 passed in 0.12s =========================" + chr(10))
+        (trial_dir / "verifier" / "test-stdout.txt").write_text(default if verifier_stdout is None else verifier_stdout)
     logs = trial_dir / "agent"
     logs.mkdir()
     (logs / "aas_steps.jsonl").write_text("".join(json.dumps(s) + "\n" for s in steps))

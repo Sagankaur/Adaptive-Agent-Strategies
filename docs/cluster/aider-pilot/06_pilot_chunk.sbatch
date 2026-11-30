@@ -12,6 +12,7 @@
 #   AAS_GPU_TYPE, AAS_EXPECTED_DRAW_SHA256, AAS_EXPECTED_POOL_SHA256 (pinned OUTSIDE the draw file),
 #   AAS_EXPECTED_TASK_SIF_SHA256, AAS_EXPECTED_PATCH_SHA256, AAS_EXPECTED_S0_SHA256,
 #   AAS_EXPECTED_MANIFEST_SHA256, AAS_EXPECTED_SYSTEM_PROMPT_SHA256,
+#   AAS_TAMPER_EVIDENCE (gate 6 reward-tamper probe, profile tamper; 09_gate6_reward_tamper.sbatch),
 #   AAS_ISOLATION_EVIDENCE (gate 6, JSON kind=dynamic), AAS_EGRESS_EVIDENCE (gate 7, JSON kind=dynamic),
 #   (optional, ONLY with AAS_LIFECYCLE=1: AAS_ALLOW_PROVISIONAL_GATE6=1; a scored chunk exits 2 if it is set)
 #   AAS_EVIDENCE_MAX_AGE_HOURS. Evidence files follow schema aas-gate-evidence-v1 and are validated by
@@ -25,7 +26,7 @@
 #SBATCH --qos=short
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=64G
-#SBATCH --time=03:00:00
+#SBATCH --time=02:00:00
 
 set -eo pipefail
 source /etc/profile
@@ -88,6 +89,7 @@ trap cleanup EXIT
 : "${AAS_EXPECTED_S0_SHA256:?}"
 : "${AAS_EXPECTED_MANIFEST_SHA256:?}"
 : "${AAS_ISOLATION_EVIDENCE:?gate 6 evidence file}"
+: "${AAS_TAMPER_EVIDENCE:?gate 6 reward-tamper evidence file}"
 : "${AAS_EGRESS_EVIDENCE:?gate 7 evidence file}"
 : "${AAS_EVIDENCE_MAX_AGE_HOURS:?max evidence age in hours}"
 : "${AAS_GPU_TYPE:?set the GPU type (no default)}"
@@ -98,6 +100,7 @@ case "$AAS_MAX_OUTPUT_TOKENS$AAS_SEED_ROOT${AAS_CHUNK_INDICES:-}" in *"[TO FREEZ
 [[ "$AAS_MAX_OUTPUT_TOKENS" =~ ^[0-9]+$ && "$AAS_SEED_ROOT" =~ ^[0-9]+$ ]] || { echo "non_integer_frozen_value"; exit 2; }
 [ -f "$AAS_ISOLATION_EVIDENCE" ] || { echo "isolation_evidence_missing"; exit 2; }
 [ -f "$AAS_EGRESS_EVIDENCE" ] || { echo "egress_evidence_missing"; exit 2; }
+[ -f "$AAS_TAMPER_EVIDENCE" ] || { echo "tamper_evidence_missing"; exit 2; }
 # Gate 6 evidence is PROVISIONAL until the lifecycle trial's real Apptainer argv is attached (notes section 9).
 # The lifecycle run therefore may accept provisional gate 6 evidence; a scored chunk NEVER may, and refuses the flag.
 PROVISIONAL_ARG=()
@@ -153,6 +156,7 @@ CHECKER="$SOURCE/docs/cluster/aider-pilot/06_check_evidence.py"
 # Gates 6 and 7: JSON evidence validated against this job's own hashes (fail closed).
 "$PYTHON" "$CHECKER" validate --file "$AAS_ISOLATION_EVIDENCE" --gate 6 --kinds dynamic   --task-sif-sha256 "$TASK_SIF_HASH" --patch-sha256 "$PATCH_HASH" --source-commit "$SOURCE_COMMIT"   --max-age-hours "$AAS_EVIDENCE_MAX_AGE_HOURS" --require-dynamic-checks --job-log-root "$FRESH/gate6" --expected-partition "$SLURM_JOB_PARTITION" --expected-gpu-type "$AAS_GPU_TYPE" --expected-manifest-sha256 "$MANIFEST_HASH" ${PROVISIONAL_ARG[@]+"${PROVISIONAL_ARG[@]}"} || { echo "isolation_evidence_invalid"; exit 3; }
 "$PYTHON" "$CHECKER" validate --file "$AAS_EGRESS_EVIDENCE" --gate 7 --kinds dynamic   --task-sif-sha256 "$TASK_SIF_HASH" --patch-sha256 "$PATCH_HASH" --source-commit "$SOURCE_COMMIT"   --max-age-hours "$AAS_EVIDENCE_MAX_AGE_HOURS" --require-dynamic-checks --job-log-root "$FRESH/gate7" --expected-partition "$SLURM_JOB_PARTITION" --expected-gpu-type "$AAS_GPU_TYPE" --expected-manifest-sha256 "$MANIFEST_HASH" || { echo "egress_evidence_invalid"; exit 3; }
+"$PYTHON" "$CHECKER" validate --file "$AAS_TAMPER_EVIDENCE" --gate 6 --kinds dynamic   --task-sif-sha256 "$TASK_SIF_HASH" --patch-sha256 "$PATCH_HASH" --source-commit "$SOURCE_COMMIT"   --max-age-hours "$AAS_EVIDENCE_MAX_AGE_HOURS" --require-dynamic-checks --profile tamper --job-log-root "$FRESH/gate6tamper" --expected-partition "$SLURM_JOB_PARTITION" --expected-gpu-type "$AAS_GPU_TYPE" --expected-manifest-sha256 "$MANIFEST_HASH" || { echo "tamper_evidence_invalid"; exit 3; }
 RUNNER_HASH=$(sha256sum "$SOURCE/docs/cluster/aider-pilot/06_run_pilot.py" | awk '{print $1}')
 AGENT_HASH=$(sha256sum "$SOURCE/environments/harbor_agent.py" | awk '{print $1}')
 export PYTHONPATH="$SOURCE"
@@ -257,9 +261,12 @@ log "starting localhost-only model server on port $PORT"
 apptainer exec --nv --containall --bind "$SCR/models:/models:ro" "$SERVER_IMAGE" \
   env LD_LIBRARY_PATH="/app:/usr/local/cuda/lib64:/.singularity.d/libs" \
   /app/llama-server -m "$MODEL_ID" --host 127.0.0.1 --port "$PORT" \
-  -c 32768 -np 1 -ngl 999 -t 8 -tb 8 --jinja --metrics --log-disable >/dev/null 2>&1 &
+  -c 32768 -np 1 -ngl 999 -t 8 -tb 8 --jinja --metrics >"$OUT/llama-server.log" 2>&1 &
 SERVER_PID=$!
 echo "$SERVER_PID" > "$OUT/server.pid"
+# LOCAL-ONLY: the server log may contain model output or prompt fragments (task text). Never copy it into docs/ or
+# an artifact before it has been inspected; permissions are restricted.
+chmod 600 "$OUT/llama-server.log" 2>/dev/null || true
 
 READY=0
 for _ in $(seq 1 90); do

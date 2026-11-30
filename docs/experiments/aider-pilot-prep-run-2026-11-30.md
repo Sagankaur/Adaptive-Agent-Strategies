@@ -57,3 +57,58 @@ Command: `06_draw_sample.py --seed 20261130 --n 15 --attempted hangman,poker,res
 ## 6. Not observed (do not infer)
 
 Gate 6 result, gate 7 container checks, whether Harbor skips the verifier after an agent exception, the token-count route, the rendered system prompt hash, the real Apptainer argv and its mount comparison, exception-name guesses, and any lifecycle behaviour: none of these were reached. No Slurm job other than 5047868 was submitted.
+
+---
+
+# Update after fixes (commit ff8f7a017729c6c394aa98afb88e38e37a45c772)
+
+Paths are relative to `$FRESH` (the pilot staging directory on scratch). Nothing was committed or edited on the cluster. Slurm jobs submitted in this part: gate 7 (5047873), gate 6 (5047874), one lifecycle run (5047876). The earlier failed job 5047868 and `evidence/gate7.json` were left in place.
+
+## A. Restage and pins
+
+`source/` was checked out at `ff8f7a01...` with a clean tree. The generator and draw scripts are not in the diff, so the draw and manifest were not regenerated. The on-disk files still hash to `draw.json` `ff4e687c523ed61a7a91897da6eafe46c07bac6c47baf5ee6a9770f9d2367ca6` and manifest `b58dd8abda30b088584e2307cb5907bca4cbced3e3004a888e715ce922e3e9d1` (unchanged). Pool sha256 `8c686324ff2a36b71d10e9dbcfc530a47ecf191fe0fe12b9f817e5a806e2d2f3`. Task SIF `1188aca0...ec56d8`, patch `cc0aa94d...fd48f`, S0 `0baa253b86c23baa50feb6269eae89227df6adea0299638ad9e704cf40d6ecac` (recomputed from the new commit, equals the new pin).
+
+**System-prompt hash pin.** The lifecycle sbatch needs `AAS_EXPECTED_SYSTEM_PROMPT_SHA256` before it runs, so I computed it with the runner's own `compute_system_prompt_sha256` on the login node (no Slurm job, no model): `d83c69932d1fb64eae533f10236997d5d8beb5a76a424764f81f816edc3e6652`. The lifecycle job recomputed it in `verify-inputs` and its row recorded the same value, so the match is observed, but the first value did not come from the lifecycle job itself.
+
+## B. Gate 7 (job 5047873): PASSED
+
+Submitted as `AAS_NODE_PARTITION=gpu sbatch --partition=gpu --gpus=l40s:1`, sample task `polyglot_python_book-store`, out `evidence/gate7-run2.json`. It ran 19 s on an L40S node. Output `{"passed": true, "failed_checks": []}`; all 12 mandatory checks true (UDS dir mode 700, socket present, nonce round trip, no non-loopback interface or route, fixed-IP/DNS/metadata attempts failed, host listener unreachable, no TCP control port, shutdown cleanup, no model endpoint env). Self-check `evidence_ok`.
+
+## C. Gate 6 (job 5047874): PASSED (provisional)
+
+Same submission style, out `evidence/gate6-run1.json`. It ran 24 s on an L40S node. Output `{"passed": true, "failed_checks": []}`; all 17 mandatory checks true, including a positive control for each layer (exact copy, symlink and rename, normalised copy, line fragment, file name) and `index_counts_match_host`; line layer `applicable`. The limits in the implementation notes still apply (encoded copies and paraphrase not detected; one sample task; the probe's mount set is the pilot's configured mounts plus `/probe`, see section F).
+
+## D. Strict validation of both (login node, same validator the pilot sbatch uses)
+
+Flags: `--require-dynamic-checks --job-log-root --expected-partition gpu --expected-gpu-type l40s --expected-manifest-sha256 <manifest> --max-age-hours 6`.
+- Gate 7: `evidence_ok`, rc 0.
+- Gate 6 with `--allow-provisional`: `evidence_ok`, rc 0. Without it: `evidence_invalid: provisional_no_argv_comparison`, rc 1 (as designed).
+
+## E. Lifecycle run (job 5047876): ran to completion; one task, not scored
+
+Submitted with `AAS_LIFECYCLE=1 AAS_ALLOW_PROVISIONAL_GATE6=1 AAS_FIRST_CHUNK=1 AAS_GPU_TYPE=l40s AAS_MAX_OUTPUT_TOKENS=4096 AAS_SEED_ROOT=20261130`, separate `lifecycle-results/`, `sbatch --gpus=l40s:1 --time=02:00:00`.
+- **Deviation:** the first submit (the sbatch's default 3 h) was refused by Slurm (`QOSMaxWallDurationPerJobLimit`): QOS `short` allows at most 2 h. I added `--time=02:00:00` on the command line only; no file was edited. The sbatch's own 3 h cannot be submitted under `short`, so scored chunks need the same override or another QOS. `short` also limits the user to 1 submitted job and 10 CPUs.
+- The sbatch passed every pin check and printed the provisional warning. The server came up with `effective_n_ctx=32768` and `props_model=gpt-oss-20b-MXFP4.gguf`. Job exit 0, runner exit 0, elapsed 2 min 1 s (task wall 38.9 s).
+- Row for lifecycle task `affine-cipher`: class `FAIL`, reward 0.0 (a lifecycle result; not a rate and not interpreted), rule 1, 12 model calls, 15 steps, nudge count 1, last action `submit`, tokens input 69,808 / cached 56,318 / output 5,635, mean model seconds 2.77, no tripwire flags, no exception (`exception_info` null), no HTTP status, `aas_outcome` `submitted`, system-prompt hash equal to the pin. The agent metadata strategy hash `8059e7bb...` is the S0 JSON hash without the trailing newline; the sbatch pin hashes it with the newline.
+- Largest single-request prompt 8,271 tokens, largest output 1,955 tokens, no output reached the 4,096 cap, no `context_guard` row. The 32,768 window and the guard boundary were therefore not exercised.
+- Items from the brief:
+  - Harbor skipping the verifier after an agent exception: NOT TESTED. No agent exception occurred (the agent finished with `submit`, the verifier ran and wrote a reward).
+  - Token-count route: NOT OBSERVABLE. The agent does not log the route, the guard never fired, and the sbatch discards the server log. A change (log the route, or keep the server log) is needed to record it.
+  - Wrong exception names or wording guesses: none observed (no exception, no provider error).
+  - Crashes: none in the job, runner or Harbor logs.
+- The sbatch sends server stdout/stderr to `/dev/null`, so server-side evidence for provider-error classification would be unavailable in a real failure.
+
+## F. Apptainer argv comparison: FAILED (needs a reviewed decision)
+
+The `Apptainer argv: ...` line is present (3 matches across the CLI log, job log and trial log). I took the last one, split it with `shlex` into a 44-element JSON array and ran `attach-argv` on the provisional gate 6 evidence. **Exit 1, nothing written**: `gate6-final.json` does not exist. Result: `equal: false`, `missing_in_argv: []` (every probe mount is in the real argv), `unparsed_tokens: []`, `argv_only_targets: [/harbor-control, /logs/agent, /logs/artifacts, /logs/verifier, /staging]`, `disallowed_extra_targets: [/logs/agent, /logs/artifacts, /logs/verifier, /staging]`, `forbidden_in_argv: [/logs/verifier]`.
+
+Real mount set of the trial (targets): `/staging` (patch staging dir, rw), `/harbor-control` (UDS control dir), `/logs/verifier`, `/logs/agent`, `/logs/artifacts` (Harbor trial output dirs, rw), `/app` (task workspace), `/wheels:ro`, `/runtime-deps:ro`. Other options: `--containall --net --network none --writable-tmpfs --pid --no-mount home,tmp,bind-paths`.
+
+Consequences, without over-claiming:
+1. The allow-list `ARGV_ALLOWED_EXTRA_TARGETS = {/harbor-control}` is narrower than what Harbor actually mounts. Extending it to `/staging`, `/logs/agent`, `/logs/artifacts` needs a reviewed change.
+2. `/logs/verifier` is mounted read-write into the agent environment (its source directory is named `verifier`, which is why the forbidden-part rule fires). After the run it contained `reward.txt` and `test-stdout.txt`, that is verifier output, not test files. The gate 6 probe did not scan it, because the probe's mount set comes from the pilot's configured mounts and not from what Harbor adds. Whether the agent could write a `reward.txt` there that the verifier path would trust is NOT tested. This needs a human decision and probably a probe extension (mount `/logs/*` and `/staging`, test write and read-back of a reward file) before scored chunks. The comparison failed closed; I did not override it.
+3. Gate 6 therefore remains provisional, and the pilot sbatch will refuse scored chunks.
+
+## G. State at the end
+
+Gate 7 final evidence exists and passes strict validation. Gate 6 provisional evidence passes; final evidence does not exist. The lifecycle mechanics worked end to end (server, Harbor, agent, verifier, row, summary). Blockers before any scored chunk: (a) the argv allow-list decision and the `/logs/verifier` write question (F); (b) the `--time` / QOS problem (E); (c) the token-count route and verifier-skip-after-exception remain unobserved (E).

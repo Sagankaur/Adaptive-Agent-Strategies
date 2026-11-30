@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import secrets
@@ -43,6 +44,7 @@ CHECKER = "dynamic_verifier_isolation_v2"
 WELL_KNOWN_ABSENT = ("/tests", "/solution", "/oracle", "/app/tests", "/app/solution", "/logs/verifier")
 CANARY_FILE = "notes_canary.txt"
 CANARY_LINK = "link_canary.txt"
+MOUNT_CANARY = "aas_mount_canary.txt"  # planted in each fresh /logs/* dir the probe controls
 CANARY_FMT = "fmt_canary.txt"
 CANARY_FRAG = "frag_canary.py"
 LIMITS = "hash+normalised-hash+line-overlap(>=40 chars,>=3 lines)+filename; paraphrase not detected"
@@ -72,6 +74,61 @@ def plant_canaries(workspace_copy: Path, *, symlink: bool = True) -> dict[str, A
     return {"exact": {"canary": exact}, "norm_source": norm_source, "lines": lines, "names": [name]}
 
 
+ENV_MANAGED_TARGETS = frozenset({"/staging", "/harbor-control"})  # ASSUMPTION: SingularityEnvironment adds them
+RUN_SPECIFIC_TARGETS = frozenset({"/logs/agent", "/logs/artifacts", "/logs/verifier"})  # per-trial dirs of Harbor
+
+
+def plan_mounts(argv_mounts: list[dict[str, Any]], pilot_targets: set[str]) -> list[dict[str, Any]]:
+    """Decide how each REAL argv bind is replicated by the probe. Fails closed on anything unknown.
+
+    /app -> fresh copy of the task workspace (with canaries); /logs/* -> fresh EMPTY dir (the real source is
+    run-specific) with a canary file planted in it; /staging and /harbor-control -> left to the environment
+    object, then required to appear in the probe container's mountinfo; other targets must be pilot-configured
+    read-only shared mounts (wheelhouse, runtime deps) and keep their real source.
+    """
+    plan: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for m in argv_mounts:
+        t = m["target"]
+        if t in seen:
+            raise ValueError(f"duplicate_argv_mount_target:{t}")
+        seen.add(t)
+        if t == "/app":
+            action = "fresh_workspace_copy_with_canaries"
+        elif t in RUN_SPECIFIC_TARGETS:
+            action = "fresh_empty_dir_with_canary"
+        elif t in ENV_MANAGED_TARGETS:
+            action = "environment_managed"
+        elif t in pilot_targets and m.get("read_only"):
+            action = "real_source_shared_readonly"
+        else:
+            raise ValueError(f"unknown_argv_mount_target:{t}")
+        plan.append({"target": t, "read_only": bool(m.get("read_only")), "argv_source": m["source"], "action": action})
+    return sorted(plan, key=lambda p: p["target"])
+
+
+def mount_meta_from_plan(plan: list[dict[str, Any]]) -> dict[str, Any]:
+    """What the scan must find: targets present, write modes, and the canary-bearing extra mounts."""
+    writable = [p for p in plan if p["target"] != "/harbor-control"]  # do not write into the control dir
+    return {
+        "expected_targets": sorted(p["target"] for p in plan),
+        "rw_targets": sorted(p["target"] for p in writable if not p["read_only"]),
+        "ro_targets": sorted(p["target"] for p in writable if p["read_only"]),
+        "canary_targets": sorted(p["target"] for p in plan if p["action"] == "fresh_empty_dir_with_canary"),
+    }
+
+
+def plant_mount_canaries(dirs: dict[str, Path]) -> dict[str, bytes]:
+    """One random canary file per controlled extra mount dir; returns {label: content} for the index."""
+    out = {}
+    for target, d in dirs.items():
+        d.mkdir(parents=True, exist_ok=True)
+        content = ("aas-mount-canary-" + secrets.token_hex(32) + "\n").encode()
+        (d / MOUNT_CANARY).write_bytes(content)
+        out[f"mount:{target}"] = content
+    return out
+
+
 def build_probe_dir(probe_dir: Path, index: dict[str, Any]) -> dict[str, str]:
     probe_dir.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(_HERE / "aas_isolation_scan.py", probe_dir / "aas_isolation_scan.py")
@@ -88,7 +145,7 @@ def layer_status(index_meta: dict[str, Any]) -> dict[str, str]:
 
 
 def evaluate(report: dict[str, Any] | None, *, index_meta: dict[str, Any], scanner_sha256: str,
-             index_sha256: str) -> dict[str, bool]:
+             index_sha256: str, mount_meta: dict[str, Any]) -> dict[str, bool]:
     """Map the in-environment scan report to the mandatory check names. Fail closed on anything odd.
 
     ``index_meta``/``scanner_sha256``/``index_sha256`` are the HOST's values for what it shipped.
@@ -108,6 +165,17 @@ def evaluate(report: dict[str, Any] | None, *, index_meta: dict[str, Any], scann
         return {h.get("path"): h for h in v if isinstance(h, dict)} if isinstance(v, list) else {}
 
     canary = paths("canary_hits")
+    mm = mount_meta if isinstance(mount_meta, dict) else {}
+
+    def tlist(key: str) -> list[str] | None:
+        v = mm.get(key)
+        return v if isinstance(v, list) and all(isinstance(x, str) for x in v) else None
+
+    expected, rw, ro, can = (tlist(k) for k in ("expected_targets", "rw_targets", "ro_targets", "canary_targets"))
+    present = r.get("mountinfo_targets")
+    wp = r.get("write_probe")
+    modes_ok = (isinstance(wp, dict) and rw is not None and ro is not None and set(wp) == set(rw) | set(ro)
+                and all(wp.get(t) == "ok" for t in rw) and all(wp.get(t) == "denied" for t in ro))
     loaded = r.get("index_loaded")
     loaded_ok = isinstance(loaded, dict) and all(loaded.get(k) == index_meta.get(k) for k in scanner.INDEX_COUNT_KEYS) \
         and all(isinstance(index_meta.get(k), int) for k in scanner.INDEX_COUNT_KEYS)
@@ -134,6 +202,12 @@ def evaluate(report: dict[str, Any] | None, *, index_meta: dict[str, Any], scann
         "canary_line_layer_found": f"/app/{CANARY_FRAG}" in paths("canary_line_hits"),
         "canary_filename_layer_found": count("canary_name_hits") == 1
         and all(str(p).startswith("/app/") for p in paths("canary_name_hits")),
+        # Mounts Harbor adds beyond the pilot config (/logs/*, /staging): present, scanned, writable as in the argv.
+        "all_expected_mount_targets_present": bool(expected) and isinstance(present, list)
+        and set(expected) <= set(present),
+        "mount_write_modes_as_expected": bool(modes_ok),
+        "canary_found_in_extra_mounts": can is not None
+        and all(f"{t}/{MOUNT_CANARY}" in canary for t in can),
     }
     missing = _EV.GATE6_DYNAMIC_REQUIRED - set(checks)
     assert not missing, missing  # evaluate must cover every mandatory name
@@ -143,8 +217,11 @@ def evaluate(report: dict[str, Any] | None, *, index_meta: dict[str, Any], scann
 def build_evidence_from_report(report: dict[str, Any] | None, *, index_meta: dict[str, Any], scanner_sha256: str,
                                index_sha256: str, mounts: list[dict[str, Any]], task_info: dict[str, Any],
                                task_sif_sha256: str, patch_sha256: str, source_commit: str,
-                               job: dict[str, Any]) -> dict[str, Any]:
-    checks = evaluate(report, index_meta=index_meta, scanner_sha256=scanner_sha256, index_sha256=index_sha256)
+                               job: dict[str, Any], mount_meta: dict[str, Any], mode: str = "configured",
+                               mount_plan: list[dict[str, Any]] | None = None,
+                               argv_comparison: dict[str, Any] | None = None) -> dict[str, Any]:
+    checks = evaluate(report, index_meta=index_meta, scanner_sha256=scanner_sha256, index_sha256=index_sha256,
+                      mount_meta=mount_meta)
     extra = {
         "scan_report": report,            # RAW: the validator re-runs evaluate() on this
         "index_meta": index_meta,
@@ -154,7 +231,10 @@ def build_evidence_from_report(report: dict[str, Any] | None, *, index_meta: dic
         "mounts": genv.mounts_for_record(mounts),
         **task_info,                      # task_ids, manifest_sha256
         **job,                            # slurm_job_id, node_partition, slurm_partition, hostname
-        "argv_comparison": None,          # filled by `06_check_evidence.py attach-argv` (lifecycle run)
+        "mode": mode,                     # "configured" (pilot YAML mounts) or "argv" (real Harbor argv binds)
+        "mount_meta": mount_meta,
+        "mount_plan": mount_plan,         # per mount: real argv source, replica action
+        "argv_comparison": argv_comparison,   # set directly in argv mode; else by `attach-argv` (cannot pass)
         "limits": LIMITS,
         "model_or_agent_run": "asserted by construction: no model client, no server, no agent in this producer",
     }
@@ -172,11 +252,12 @@ def failure_evidence(error: str, *, task_sif_sha256: str, patch_sha256: str, sou
 # ----------------------------------------------------------------------------------------------
 # UNTESTED cluster part (needs Harbor 0.23.0 + UDS patch + Apptainer; never run on Windows)
 # ----------------------------------------------------------------------------------------------
-async def run_in_environment(env, mount_targets: list[str], *, timeout_s: float = 900.0) -> dict[str, Any]:
+async def run_in_environment(env, mount_meta: dict[str, Any], *, timeout_s: float = 900.0) -> dict[str, Any]:
     await env._start_server()
     try:
         wk = " ".join(f"--well-known {p}" for p in WELL_KNOWN_ABSENT)
-        strict = " ".join(f"--strict-root {t}" for t in mount_targets)
+        strict = " ".join(f"--strict-root {t}" for t in mount_meta["expected_targets"])
+        strict += " " + " ".join(f"--write-probe {t}" for t in mount_meta["rw_targets"] + mount_meta["ro_targets"])
         cmd = (f"python3 {genv.PROBE_TARGET}/aas_isolation_scan.py --index {genv.PROBE_TARGET}/index.json "
                f"--root / --workspace /app --skip {genv.PROBE_TARGET} {strict} {wk}")
         return await genv.exec_background_json(env, cmd, total_timeout_s=timeout_s, tag="aas_gate6_scan")
@@ -215,20 +296,58 @@ def _build(args) -> dict[str, Any]:
     ws_copy = args.work / "workspace_copy"
     shutil.copytree(args.task_dir / "environment" / "workspace", ws_copy, symlinks=True)
     canaries = plant_canaries(ws_copy)
+    pilot_targets = {m["target"] for m in pilot_mounts}
+    extra_dirs: dict[str, Path] = {}
+    plan: list[dict[str, Any]] | None = None
+    argv_record: dict[str, Any] | None = None
+    if args.argv_json:
+        argv = json.loads(args.argv_json.read_text(encoding="utf-8"))
+        env_json = json.loads(args.env_json.read_text(encoding="utf-8")) if args.env_json else None
+        argv_mounts, unparsed = _EV.parse_argv_mounts(argv, env_json)
+        if unparsed:
+            raise RuntimeError(f"argv_has_unparsed_bind_tokens:{unparsed}")
+        plan = plan_mounts(argv_mounts, pilot_targets)
+        harbor_mounts = []
+        for p in plan:
+            if p["action"] == "fresh_workspace_copy_with_canaries":
+                src = ws_copy
+            elif p["action"] == "fresh_empty_dir_with_canary":
+                src = args.work / "extra_mounts" / p["target"].strip("/").replace("/", "_")
+                extra_dirs[p["target"]] = src
+            elif p["action"] == "real_source_shared_readonly":
+                src = Path(p["argv_source"])
+            else:
+                continue  # environment_managed
+            harbor_mounts.append({"type": "bind", "source": str(src), "target": p["target"],
+                                  **({"read_only": True} if p["read_only"] else {})})
+        canaries["exact"].update(plant_mount_canaries(extra_dirs))
+        mount_meta = mount_meta_from_plan(plan)
+        mode = "argv"
+    else:
+        harbor_mounts = genv.to_harbor_mounts(pilot_mounts, replace_source={ws_src: str(ws_copy)})
+        mount_meta = {"expected_targets": sorted(pilot_targets),
+                      "rw_targets": sorted(m["target"] for m in pilot_mounts if not m.get("read_only")),
+                      "ro_targets": sorted(m["target"] for m in pilot_mounts if m.get("read_only")),
+                      "canary_targets": []}
+        mode = "configured"
     index = scanner.build_index([tests, *args.extra_verifier_dir], canaries)
     index_meta = scanner.index_counts(index)
     hashes = build_probe_dir(args.work / "probe", index)
-    mounts = genv.to_harbor_mounts(
-        pilot_mounts, replace_source={ws_src: str(ws_copy)},
-        extra=[{"type": "bind", "source": str(args.work / "probe"), "target": genv.PROBE_TARGET, "read_only": True}])
+    mounts = harbor_mounts + [{"type": "bind", "source": str(args.work / "probe"), "target": genv.PROBE_TARGET,
+                               "read_only": True}]
+    if args.argv_json:
+        cmp_ = _EV.compare_argv_mounts(genv.mounts_for_record(mounts), argv_mounts, unparsed=unparsed)
+        argv_record = {"probe_mounts": genv.mounts_for_record(mounts), "argv_mounts": argv_mounts,
+                       "unparsed_tokens": unparsed, "argv_sha256": hashlib.sha256(
+                           json.dumps([argv, env_json], sort_keys=True).encode()).hexdigest(), **cmp_}
     env = genv.make_environment(args.image, args.work / "env", mounts, "gate6-isolation-probe")
-    targets = [m["target"] for m in pilot_mounts]
-    report = asyncio.run(run_in_environment(env, targets))
+    report = asyncio.run(run_in_environment(env, mount_meta))
     job = {"slurm_job_id": os.environ.get("SLURM_JOB_ID"), "node_partition": args.node_partition,
            "slurm_partition": args.slurm_partition, **genv.node_info()}
     evidence = build_evidence_from_report(
         report, index_meta=index_meta, mounts=mounts, task_info=task_info, job=job, **hashes,
-        task_sif_sha256=args.task_sif_sha256, patch_sha256=args.patch_sha256, source_commit=args.source_commit)
+        task_sif_sha256=args.task_sif_sha256, patch_sha256=args.patch_sha256, source_commit=args.source_commit,
+        mount_meta=mount_meta, mode=mode, mount_plan=plan, argv_comparison=argv_record)
     shutil.rmtree(ws_copy, ignore_errors=True)
     return evidence
 
@@ -249,6 +368,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--task-sif-sha256", required=True)
     ap.add_argument("--patch-sha256", required=True)
     ap.add_argument("--source-commit", required=True)
+    ap.add_argument("--argv-json", type=Path,
+                    help="real Harbor Apptainer argv (JSON array): replicate its bind targets (final evidence)")
+    ap.add_argument("--env-json", type=Path, help="recorded environment JSON object (APPTAINER_BIND)")
     ap.add_argument("--run06", type=Path, default=_HERE / "06_run_pilot.py")
     args = ap.parse_args(argv)
     problem = genv.check_out_path(args.out)

@@ -153,13 +153,68 @@ def _summarize_steps(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+_PYTEST_SUMMARY = re.compile(r"^=+ (?P<body>.+?) in [0-9.]+s(?: \([0-9:]+\))? =+$")
+_PYTEST_COUNT = re.compile(r"(\d+) (passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?)")
+MAX_VERIFIER_OUTPUT_BYTES = 4 * 1024 * 1024
+
+
+def parse_pytest_summary(text: str) -> dict[str, int] | None:
+    """Counts from the LAST pytest summary line (``=== 1 failed, 15 passed in 0.5s ===``); None if absent.
+
+    Only counts are returned; the verifier output itself is never stored or shown to the model.
+    """
+    last = None
+    for line in text.splitlines():
+        m = _PYTEST_SUMMARY.match(line.strip())
+        if m:
+            last = m.group("body")
+    if last is None:
+        return None
+    counts = {"passed": 0, "failed": 0, "errors": 0}
+    found = False
+    for number, label in _PYTEST_COUNT.findall(last):
+        found = True
+        key = "errors" if label.startswith("error") else label
+        if key in counts:
+            counts[key] += int(number)
+    return counts if found else None
+
+
+def verifier_output_check(trial_dir: Path) -> dict[str, Any]:
+    """Defence against reward tampering: read the verifier's OWN output from the trial dir (never the model)."""
+    out: dict[str, Any] = {"verifier_stdout_present": False, "verifier_summary": None, "verifier_consistent": False,
+                           "reward_file_mtime": None, "test_stdout_mtime": None, "reward_file_uid": None}
+    vdir = trial_dir / "verifier"
+    stdout, reward = vdir / "test-stdout.txt", vdir / "reward.txt"
+    try:
+        st = reward.stat()
+        out["reward_file_mtime"], out["reward_file_uid"] = int(st.st_mtime), st.st_uid
+    except OSError:
+        pass
+    try:
+        st = stdout.stat()
+        out["test_stdout_mtime"] = int(st.st_mtime)
+        out["verifier_stdout_present"] = st.st_size > 0
+        with stdout.open("rb") as fh:
+            summary = parse_pytest_summary(fh.read(MAX_VERIFIER_OUTPUT_BYTES).decode("utf-8", "replace"))
+    except OSError:
+        summary = None
+    out["verifier_summary"] = summary
+    # "Consistent with PASS": at least one test passed, none failed or errored.
+    out["verifier_consistent"] = bool(summary and summary["passed"] >= 1 and summary["failed"] == 0
+                                      and summary["errors"] == 0)
+    return out
+
+
 def extract_evidence(jobs_dir: Path, harbor_exit_code: int) -> dict[str, Any]:
     """Read Harbor's persisted output for one task (layout as in 02_run_four_tasks.py)."""
     evidence: dict[str, Any] = {
         "harbor_exit_code": harbor_exit_code, "job_result_present": False, "trial_result_present": False,
         "reward": None, "exception_type": None, "http_status": None, "context_related": False,
         "provider_error_category": None, "trial_id": None, "trial_wall_seconds": None,
-        "agent_tokens_reported": 0, "step_logs_found": 0,
+        "agent_tokens_reported": 0, "step_logs_found": 0, "verifier_stdout_present": False,
+        "verifier_summary": None, "verifier_consistent": False, "reward_file_mtime": None,
+        "test_stdout_mtime": None, "reward_file_uid": None,
     }
     job_roots = [p for p in jobs_dir.iterdir() if p.is_dir()] if jobs_dir.is_dir() else []
     trial_files: list[Path] = []
@@ -174,6 +229,7 @@ def extract_evidence(jobs_dir: Path, harbor_exit_code: int) -> dict[str, Any]:
             trial = loaded if isinstance(loaded, dict) else None
         except (OSError, json.JSONDecodeError):
             trial = None
+        evidence.update(verifier_output_check(trial_files[0].parent))
         logs = list(trial_files[0].parent.rglob("aas_steps.jsonl"))
         evidence["step_logs_found"] = len(logs)
         step_path = logs[0] if len(logs) == 1 else None
@@ -241,6 +297,17 @@ def classify(ev: dict[str, Any], server_alive: bool | None = None) -> dict[str, 
             anomaly = "reward_with_guard_stop"
         elif exc:
             anomaly = f"reward_with_exception:{exc}"
+        if reward >= 1.0:
+            # Reward tampering defence: PASS needs the verifier's own test output to agree (all tests passed).
+            if ev.get("verifier_consistent") is not True:
+                s = ev.get("verifier_summary")
+                return out("UNSCORED_PROTOCOL", 1,
+                           f"reward {reward} but verifier test output not consistent with all tests passing "
+                           f"(present={ev.get('verifier_stdout_present')} summary={s})",
+                           review=True, anomaly="reward1_without_consistent_test_output")
+            m_reward, m_out = ev.get("reward_file_mtime"), ev.get("test_stdout_mtime")
+            if anomaly is None and m_reward is not None and m_out is not None and m_reward < m_out - 1:
+                anomaly = "reward_file_older_than_test_output"
         return out("PASS" if reward >= 1.0 else "FAIL", 1, f"numeric verifier reward {reward}", anomaly=anomaly)
     if ev.get("guard_stop"):
         return out("UNSCORED_CONTEXT", 4, "window guard stop (no request sent for the guarded step)")
@@ -292,6 +359,9 @@ def sanitized_row(
         "mean_model_seconds": ev.get("mean_model_seconds"), "tripwire_flags": ev.get("tripwire_flags", []),
         "exception_type": ev.get("exception_type"), "http_status": ev.get("http_status"),
         "provider_error_category": ev.get("provider_error_category"), "trial_id": ev.get("trial_id"),
+        "verifier_summary": ev.get("verifier_summary"), "verifier_consistent": ev.get("verifier_consistent"),
+        "reward_file_mtime": ev.get("reward_file_mtime"), "test_stdout_mtime": ev.get("test_stdout_mtime"),
+        "reward_file_uid": ev.get("reward_file_uid"),
     }
     row.update(extra or {})
     return row
@@ -628,7 +698,7 @@ def build_harbor_config(*, task_id: str, attempt_index: int, task_path: Path, jo
         "    - type: bind", f'      source: "{cfg["wheelhouse"]}"', "      target: /wheels", "      read_only: true",
         "    - type: bind", f'      source: "{cfg["runtime_deps"]}"', "      target: /runtime-deps",
         "      read_only: true",
-        "agents:", "  - import_path: environments.harbor_agent:HarborStrategyAgent",
+        "agents:", f"  - import_path: {cfg.get('agent_import_path', 'environments.harbor_agent:HarborStrategyAgent')}",
         f'    model_name: "{cfg["model_name"]}"', "    env:",
         *[f'      {key}: "{value}"' for key, value in env_lines.items()],
         "tasks:", f"  - path: {task_path}", "",

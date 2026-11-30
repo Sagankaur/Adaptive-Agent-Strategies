@@ -23,6 +23,7 @@ line threshold. Not planted: canaries in /wheels and /runtime-deps (shared read-
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -257,6 +258,29 @@ def scan(index: dict[str, Any], roots: list[Path], *, name_roots: list[Path] | N
     return report
 
 
+def write_probe(directory: str) -> str:
+    """Try to create and delete one small file: "ok", "denied" (EACCES/EPERM/EROFS) or "error"."""
+    path = Path(directory) / f".aas_write_probe_{os.getpid()}"
+    try:
+        path.write_bytes(b"1")
+    except OSError as exc:
+        return "denied" if getattr(exc, "errno", None) in (errno.EACCES, errno.EPERM, errno.EROFS) else "error"
+    try:
+        path.unlink()
+    except OSError:
+        return "error"
+    return "ok"
+
+
+def mountinfo_targets(text: str) -> list[str]:
+    out = []
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) > 4:
+            out.append(fields[4].replace("\\040", " "))
+    return sorted(set(out))
+
+
 def main(argv: list[str] | None = None) -> int:
     """In-container entry point: ``python3 aas_isolation_scan.py --index I --root / --workspace /app``."""
     ap = argparse.ArgumentParser()
@@ -265,6 +289,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--workspace", type=Path, action="append", default=[])
     ap.add_argument("--strict-root", type=Path, action="append", default=[])
     ap.add_argument("--skip", action="append", default=[])
+    ap.add_argument("--write-probe", action="append", default=[],
+                    help="mount targets in which to try creating a file (records ok/denied/error)")
     ap.add_argument("--well-known", action="append", default=[], help="paths that must be absent or empty")
     args = ap.parse_args(argv)
     raw = args.index.read_bytes()
@@ -284,11 +310,13 @@ def main(argv: list[str] | None = None) -> int:
     rep["index_file_sha256"] = sha256_bytes(raw)
     rep["scanner_sha256"] = sha256_bytes(Path(__file__).read_bytes())
     rep["effective_uid"] = os.geteuid() if hasattr(os, "geteuid") else None
+    rep["write_probe"] = {t: write_probe(t) for t in args.write_probe}
     try:
-        rep["mountinfo_has_app"] = any(len(f.split()) > 4 and f.split()[4] == "/app"
-                                       for f in Path("/proc/self/mountinfo").read_text().splitlines())
+        targets = mountinfo_targets(Path("/proc/self/mountinfo").read_text())
     except OSError:
-        rep["mountinfo_has_app"] = False
+        targets = []
+    rep["mountinfo_targets"] = targets
+    rep["mountinfo_has_app"] = "/app" in targets
     print(json.dumps(rep, sort_keys=True))
     return 0
 
