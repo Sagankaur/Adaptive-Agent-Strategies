@@ -6,8 +6,11 @@
 #   AAS_SAMPLE_TASK_DIR (one generated no-oracle task dir), AAS_EVIDENCE_OUT (new file path)
 #   AAS_NODE_PARTITION (the partition the pilot runs on; must equal this job's SLURM_JOB_PARTITION, no default)
 # Optional: AAS_TASKROOT (default $FRESH/tasks_no_oracle), AAS_SOURCE (default $FRESH/source).
-# There is NO default partition. Submit on the pilot's partition (add --gpus=... only if it requires one; no GPU is used):
-#   AAS_NODE_PARTITION=<p> sbatch --partition=<p> 07_gate6_isolation.sbatch
+# There is NO default partition. Submit on the pilot's partition AND node type. The pilot node type is the L40S, so
+# request it explicitly (a mixed partition otherwise lands on other GPUs, e.g. a V100; no GPU compute is used):
+#   AAS_NODE_PARTITION=gpu sbatch --partition=gpu --gpus=l40s:1 07_gate6_isolation.sbatch
+# The GPU name is recorded in the evidence (detail.gpu_name) and compared by the pilot sbatch (AAS_GPU_TYPE).
+# Each rerun needs a NEW AAS_EVIDENCE_OUT path: an existing file is refused (failure evidence is kept).
 #SBATCH --job-name=aas-gate6-evidence
 #SBATCH --output=/scratch/%u/aider-pilot/fresh/gate6-%j.out
 #SBATCH --error=/scratch/%u/aider-pilot/fresh/gate6-%j.err

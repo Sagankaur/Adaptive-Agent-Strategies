@@ -120,7 +120,7 @@ def last_json_line(stdout: str) -> dict[str, Any]:
 
 
 def check_task_in_manifest(task_dir: Path, taskroot: Path, manifest_path: Path) -> dict[str, Any]:
-    """The sample task must be a direct child of TASKROOT named polyglot_python_<id> with <id> in the manifest."""
+    """The sample task must be a direct child of TASKROOT named polyglot_python_<id>, whose FULL name must be in the manifest."""
     import json
 
     task_dir, taskroot = Path(task_dir).resolve(), Path(taskroot).resolve()
@@ -129,12 +129,13 @@ def check_task_in_manifest(task_dir: Path, taskroot: Path, manifest_path: Path) 
     prefix = "polyglot_python_"
     if not task_dir.name.startswith(prefix):
         raise ValueError("task_dir_name_unexpected")
-    task_id = task_dir.name[len(prefix):]
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     ids = manifest.get("generated_task_ids")
-    if not isinstance(ids, list) or task_id not in ids:
+    # The real manifest (01_generate_no_oracle_subset.py) holds FULL ids such as polyglot_python_book-store,
+    # the same as the task directory names; 06_run_pilot.check_manifest compares full ids too.
+    if not isinstance(ids, list) or task_dir.name not in ids:
         raise ValueError("task_not_in_generation_manifest")
-    return {"task_ids": [task_id], "manifest_sha256": sha256_file(manifest_path)}
+    return {"task_ids": [task_dir.name], "manifest_sha256": sha256_file(manifest_path)}
 
 
 def mounts_for_record(mounts: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -171,7 +172,8 @@ def check_out_path(out: Path) -> str | None:
 
 
 def node_info(environ: dict[str, str] | None = None) -> dict[str, Any]:
-    """Hostname, kernel, apptainer version and Slurm gres of THIS job (recorded, not compared)."""
+    """Hostname, kernel, apptainer version, GPU name and Slurm gres of THIS job (recorded for review; the GPU
+    name can be compared with the pilot's GPU type by the validator via ``expected_gpu_type``)."""
     import os
     import subprocess
 
@@ -181,8 +183,16 @@ def node_info(environ: dict[str, str] | None = None) -> dict[str, Any]:
     except (OSError, subprocess.SubprocessError):
         ver = ""
     uname = os.uname() if hasattr(os, "uname") else None
+    gpu = ""
+    try:  # same query as 06_pilot_chunk.sbatch; empty when no GPU is allocated (UNTESTED on the cluster)
+        gid = (environ.get("CUDA_VISIBLE_DEVICES") or "").split(",")[0]
+        cmd = ["nvidia-smi"] + ([f"--id={gid}"] if gid else []) + ["--query-gpu=name", "--format=csv,noheader"]
+        gpu = (subprocess.run(cmd, capture_output=True, text=True, timeout=30).stdout.strip().splitlines() or [""])[0]
+    except (OSError, subprocess.SubprocessError):
+        pass
     return {"hostname": uname.nodename if uname else "", "kernel": uname.release if uname else "",
-            "apptainer_version": ver, "slurm_gres": environ.get("SLURM_JOB_GRES") or environ.get("SLURM_GPUS") or None}
+            "apptainer_version": ver, "gpu_name": gpu,
+            "slurm_gres": environ.get("SLURM_JOB_GRES") or environ.get("SLURM_GPUS") or None}
 
 
 async def exec_background_json(env, command: str, *, poll_s: float = 5.0, total_timeout_s: float = 900.0,

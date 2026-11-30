@@ -53,7 +53,8 @@ MOUNTS = [
 ]
 TASK_INFO = {"task_ids": ["foo"], "manifest_sha256": "m" * 64}
 JOB = {"slurm_job_id": "123", "node_partition": "gpu", "slurm_partition": "gpu", "hostname": "h",
-       "kernel": "6.1.0", "apptainer_version": "apptainer version 1.3.3", "slurm_gres": None}
+       "kernel": "6.1.0", "apptainer_version": "apptainer version 1.3.3", "gpu_name": "NVIDIA L40S",
+       "slurm_gres": None}
 
 
 def _write_log(root: Path, e: dict, job_id: str = "123") -> None:
@@ -630,19 +631,107 @@ def test_last_json_line_is_robust():
             genv.last_json_line(bad)
 
 
-def test_check_task_in_manifest(tmp_path):
-    root = tmp_path / "tasks"
-    (root / "polyglot_python_foo").mkdir(parents=True)
-    (root / "polyglot_python_bar").mkdir()
-    (tmp_path / "polyglot_python_foo").mkdir()
-    man = tmp_path / "generation-manifest.json"
-    man.write_text(json.dumps({"generated_task_ids": ["foo"]}))
-    info = genv.check_task_in_manifest(root / "polyglot_python_foo", root, man)
-    assert info["task_ids"] == ["foo"] and len(info["manifest_sha256"]) == 64
+# Shape copied from the REAL generation-manifest.json written by 01_generate_no_oracle_subset.py on the cluster
+# (job prep run 2026-11-30): ALL keys, FULL ids (polyglot_python_<name>) in generated_task_ids, no task text.
+REAL_SAMPLE = ["book-store", "bowling", "connect", "dominoes", "dot-dsl", "forth", "list-ops", "paasio",
+               "phone-number", "sgf-parsing", "simple-linked-list", "transpose", "tree-building", "two-bucket",
+               "zebra-puzzle"]
+REAL_LIFECYCLE = "affine-cipher"
+HARBOR_COMMIT = "1e5c5c6db929a10a140d05e606882c671ae20729"
+POLYGLOT_COMMIT = "7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f"
+
+
+def real_manifest(**over):
+    m = {
+        "agent_network_mode": "no-network",
+        "environment_network_mode": "no-network",
+        "generated_task_ids": [f"polyglot_python_{t}" for t in [REAL_LIFECYCLE, *REAL_SAMPLE]],
+        "harbor_commit": HARBOR_COMMIT,
+        "model_episodes_run": False,
+        "oracle_artifacts_generated": False,
+        "polyglot_commit": POLYGLOT_COMMIT,
+        "reference_example_files_copied": False,
+        "task_image": "/scratch/USER/harbor-smoke/images/aider-python311-buildpack-jammy.sif",
+        "verifier_network_mode": "no-network",
+    }
+    m.update(over)
+    return m
+
+
+def test_real_manifest_fixture_has_the_real_key_set():
+    assert sorted(real_manifest()) == [
+        "agent_network_mode", "environment_network_mode", "generated_task_ids", "harbor_commit",
+        "model_episodes_run", "oracle_artifacts_generated", "polyglot_commit", "reference_example_files_copied",
+        "task_image", "verifier_network_mode"]
+    assert len(real_manifest()["generated_task_ids"]) == 16
+    # the generator writes the same full-id format (text check; the generator itself needs the polyglot checkout)
+    assert 'f"polyglot_python_{name}"' in (_DIR / "01_generate_no_oracle_subset.py").read_text()
+
+
+def _real_taskroot(tmp_path):
+    root = tmp_path / "tasks_no_oracle"
+    for tid in real_manifest()["generated_task_ids"]:
+        (root / tid).mkdir(parents=True)
+    man = root / "generation-manifest.json"
+    man.write_text(json.dumps(real_manifest(), indent=2, sort_keys=True) + "\n")
+    return root, man
+
+
+def test_check_task_in_manifest_accepts_full_ids_of_the_real_manifest(tmp_path):
+    root, man = _real_taskroot(tmp_path)
+    info = genv.check_task_in_manifest(root / "polyglot_python_book-store", root, man)
+    assert info["task_ids"] == ["polyglot_python_book-store"] and len(info["manifest_sha256"]) == 64
+    for tid in real_manifest()["generated_task_ids"]:  # every generated task dir passes (lifecycle task too)
+        assert genv.check_task_in_manifest(root / tid, root, man)["task_ids"] == [tid]
+
+
+def test_check_task_in_manifest_rejections(tmp_path):
+    root, man = _real_taskroot(tmp_path)
+    (root / "polyglot_python_hangman").mkdir()  # an attempted/excluded task that is NOT in the manifest
     with pytest.raises(ValueError, match="not_in_generation_manifest"):
-        genv.check_task_in_manifest(root / "polyglot_python_bar", root, man)
+        genv.check_task_in_manifest(root / "polyglot_python_hangman", root, man)
+    (tmp_path / "polyglot_python_book-store").mkdir()
     with pytest.raises(ValueError, match="not_directly_under_taskroot"):
-        genv.check_task_in_manifest(tmp_path / "polyglot_python_foo", root, man)
+        genv.check_task_in_manifest(tmp_path / "polyglot_python_book-store", root, man)
+    (root / "book-store").mkdir()
+    with pytest.raises(ValueError, match="name_unexpected"):
+        genv.check_task_in_manifest(root / "book-store", root, man)
+    bare = tmp_path / "bare.json"  # the old wrong assumption (bare ids) must not pass against full-id dirs
+    bare.write_text(json.dumps(real_manifest(generated_task_ids=["book-store"])))
+    with pytest.raises(ValueError, match="not_in_generation_manifest"):
+        genv.check_task_in_manifest(root / "polyglot_python_book-store", root, bare)
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"generated_task_ids": "polyglot_python_book-store"}))
+    with pytest.raises(ValueError):
+        genv.check_task_in_manifest(root / "polyglot_python_book-store", root, bad)
+
+
+def _real_draw():
+    return {"lifecycle_task": REAL_LIFECYCLE, "sample": list(REAL_SAMPLE), "source_commit": POLYGLOT_COMMIT}
+
+
+def test_runner_check_manifest_accepts_the_real_shape_and_agrees_with_the_gate_helper(tmp_path):
+    root, man = _real_taskroot(tmp_path)
+    run06.check_manifest(man, _real_draw(), HARBOR_COMMIT)  # 06_run_pilot: full ids, same file
+    ids = json.loads(man.read_text())["generated_task_ids"]
+    for t in [REAL_LIFECYCLE, *REAL_SAMPLE]:  # the runner's own task path rule matches the helper's accepted names
+        assert f"polyglot_python_{t}" in ids and (root / f"polyglot_python_{t}").is_dir()
+        assert genv.check_task_in_manifest(root / f"polyglot_python_{t}", root, man)
+    for over in ({"generated_task_ids": REAL_SAMPLE}, {"oracle_artifacts_generated": True},
+                 {"harbor_commit": "0" * 40}, {"polyglot_commit": "0" * 40}):
+        bad = tmp_path / "bad_manifest.json"
+        bad.write_text(json.dumps(real_manifest(**over)))
+        with pytest.raises(SystemExit):
+            run06.check_manifest(bad, _real_draw(), HARBOR_COMMIT)
+
+
+def test_real_manifest_ids_flow_into_strict_evidence(task, tmp_path):
+    root, man = _real_taskroot(tmp_path)
+    info = genv.check_task_in_manifest(root / "polyglot_python_book-store", root, man)
+    e = _evidence6(task, task_info=info)
+    assert e["detail"]["task_ids"] == ["polyglot_python_book-store"]
+    assert ev.validate_evidence(e, strict=True, allow_provisional=True, expected_manifest_sha256=info["manifest_sha256"],
+                                **_kw(6)) == []
 
 
 def test_check_out_path(tmp_path):
@@ -731,7 +820,8 @@ def test_exec_background_json_timeout_and_nonzero_exit():
 
 def test_node_info_has_the_recorded_keys():
     info = genv.node_info({"SLURM_JOB_GRES": "gpu:1"})
-    assert set(info) == {"hostname", "kernel", "apptainer_version", "slurm_gres"} and info["slurm_gres"] == "gpu:1"
+    assert set(info) == {"hostname", "kernel", "apptainer_version", "gpu_name", "slurm_gres"}
+    assert info["slurm_gres"] == "gpu:1" and isinstance(info["gpu_name"], str)
 
 
 # ------------------------------------------------------------------ gate 7
@@ -918,10 +1008,86 @@ def test_pilot_sbatch_validates_evidence_strictly_before_any_work():
     text = (_DIR / "06_pilot_chunk.sbatch").read_text()
     assert text.count("--require-dynamic-checks") == 2 and text.count("--expected-partition") == 2
     assert text.count("--job-log-root") == 2 and text.count("--expected-manifest-sha256") == 2
-    assert "--allow-provisional" not in text  # the pilot never accepts provisional gate 6
+    assert text.count("--allow-provisional") == 1  # only inside the lifecycle-only guard (see below)
+    assert text.count("--expected-gpu-type") == 2
     first_work = min(text.index("patch --batch"), text.index("apptainer exec --nv"))
     for needle in ("source_commit_mismatch", "isolation_evidence_invalid", "egress_evidence_invalid"):
         assert text.index(needle) < first_work, needle
+
+
+def _guard_text():
+    text = (_DIR / "06_pilot_chunk.sbatch").read_text()
+    start = text.index("PROVISIONAL_ARG=()")
+    end = text.index("\nfi\n", start) + len("\nfi\n")
+    return text[start:end]
+
+
+def test_provisional_gate6_guard_text_and_placement():
+    text = (_DIR / "06_pilot_chunk.sbatch").read_text()
+    guard = _guard_text()
+    assert "AAS_LIFECYCLE:-0" in guard and "provisional_gate6_refused_in_scored_mode" in guard
+    assert "exit 2" in guard and guard.count("--allow-provisional") == 1
+    # the guard runs before any hash comparison or evidence validation
+    for needle in ("model_hash_mismatch", 'validate --file "$AAS_ISOLATION_EVIDENCE"'):
+        assert text.index("PROVISIONAL_ARG=()") < text.index(needle), needle
+    gate6 = next(l for l in text.splitlines() if 'validate --file "$AAS_ISOLATION_EVIDENCE"' in l)
+    gate7 = next(l for l in text.splitlines() if 'validate --file "$AAS_EGRESS_EVIDENCE"' in l)
+    assert "PROVISIONAL_ARG" in gate6 and "PROVISIONAL_ARG" not in gate7 and "--allow-provisional" not in gate7
+
+
+@pytest.mark.parametrize("assign,rc,expect", [
+    ("", 0, "args=<>"),                                              # flag unset: never provisional
+    ("AAS_LIFECYCLE=1; AAS_ALLOW_PROVISIONAL_GATE6=1", 0, "args=<--allow-provisional>"),
+    ("AAS_ALLOW_PROVISIONAL_GATE6=1", 2, "provisional_gate6_refused_in_scored_mode"),
+    ("AAS_LIFECYCLE=0; AAS_ALLOW_PROVISIONAL_GATE6=1", 2, "provisional_gate6_refused_in_scored_mode"),
+    ("AAS_LIFECYCLE=0; AAS_ALLOW_PROVISIONAL_GATE6=0", 2, "provisional_gate6_refused_in_scored_mode"),  # set at all
+    ("AAS_ALLOW_PROVISIONAL_GATE6=yes", 2, "provisional_gate6_refused_in_scored_mode"),
+    ("AAS_LIFECYCLE=1; AAS_ALLOW_PROVISIONAL_GATE6=2", 2, "provisional_gate6_flag_must_be_1"),
+    ("AAS_LIFECYCLE=1; AAS_ALLOW_PROVISIONAL_GATE6=yes", 2, "provisional_gate6_flag_must_be_1"),
+])
+def test_provisional_gate6_guard_behaviour_in_bash(assign, rc, expect):
+    bash = _bash_works()
+    if bash is None:
+        pytest.skip("no usable bash")
+    script = ("set -euo pipefail\n" + assign + "\n" + _guard_text()
+              + 'echo "args=<${PROVISIONAL_ARG[*]-}>"\n')
+    r = subprocess.run([bash, "-s"], input=script.encode(), capture_output=True, timeout=60)
+    out = r.stdout.decode(errors="replace")
+    assert r.returncode == rc, (r.returncode, out, r.stderr.decode(errors="replace"))
+    assert expect in out
+    if rc == 2:
+        assert "args=<" not in out  # nothing continues past the refusal
+
+
+def test_gate6_provisional_is_rejected_by_cli_unless_flag_given(task, tmp_path, capsys):
+    e = _evidence6(task)
+    f = tmp_path / "e.json"
+    f.write_text(json.dumps(e))
+    _write_log(tmp_path / "logs", e)
+    base = ["validate", "--file", str(f), "--gate", "6", "--kinds", "dynamic", "--task-sif-sha256", SIF,
+            "--patch-sha256", PATCH, "--source-commit", COMMIT, "--max-age-hours", "1", "--require-dynamic-checks",
+            "--job-log-root", str(tmp_path / "logs"), "--expected-partition", "gpu",
+            "--expected-manifest-sha256", "m" * 64, "--expected-gpu-type", "L40S"]
+    assert ev.main(base) == 1 and "provisional_no_argv_comparison" in capsys.readouterr().out
+    assert ev.main(base + ["--allow-provisional"]) == 0
+
+
+def test_expected_gpu_type_is_compared_with_the_recorded_gpu_name(task):
+    kw = dict(strict=True, allow_provisional=True, **_kw(6))
+    assert ev.validate_evidence(_evidence6(task), expected_gpu_type="l40s", **kw) == []
+    assert ev.validate_evidence(_evidence6(task), expected_gpu_type="NVIDIA-L40S", **kw) == []
+    assert "gpu_type_mismatch" in ev.validate_evidence(_evidence6(task), expected_gpu_type="rtxp6000", **kw)
+    v100 = _evidence6(task, job=dict(JOB, gpu_name="Tesla V100-SXM2-32GB"))  # the node job 5047868 landed on
+    assert "gpu_type_mismatch" in ev.validate_evidence(v100, expected_gpu_type="L40S", **kw)
+    no_gpu = _evidence6(task, job=dict(JOB, gpu_name=""))
+    assert "gpu_type_mismatch" in ev.validate_evidence(no_gpu, expected_gpu_type="L40S", **kw)
+    assert "gpu_type_mismatch" not in ev.validate_evidence(no_gpu, **kw)  # not compared unless requested
+
+
+@pytest.mark.parametrize("name", ["07_gate6_isolation.sbatch", "08_gate7_egress_uds.sbatch"])
+def test_gate_sbatch_header_documents_l40s_and_new_out_path(name):
+    head = "\n".join((_DIR / name).read_text().splitlines()[:20])
+    assert "--gpus=l40s:1" in head and "NEW AAS_EVIDENCE_OUT" in head and "L40S" in head
 
 
 def _bash_works():

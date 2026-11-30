@@ -13,6 +13,7 @@
 #   AAS_EXPECTED_TASK_SIF_SHA256, AAS_EXPECTED_PATCH_SHA256, AAS_EXPECTED_S0_SHA256,
 #   AAS_EXPECTED_MANIFEST_SHA256, AAS_EXPECTED_SYSTEM_PROMPT_SHA256,
 #   AAS_ISOLATION_EVIDENCE (gate 6, JSON kind=dynamic), AAS_EGRESS_EVIDENCE (gate 7, JSON kind=dynamic),
+#   (optional, ONLY with AAS_LIFECYCLE=1: AAS_ALLOW_PROVISIONAL_GATE6=1; a scored chunk exits 2 if it is set)
 #   AAS_EVIDENCE_MAX_AGE_HOURS. Evidence files follow schema aas-gate-evidence-v1 and are validated by
 #   06_check_evidence.py against THIS job's own SIF/patch/commit hashes.
 #   AAS_PRIOR_CHUNK_SUMMARY (RESULTS/chunk-summaries/chunk-AAA-BBB.json of chunk k-1, complete=true)
@@ -97,6 +98,15 @@ case "$AAS_MAX_OUTPUT_TOKENS$AAS_SEED_ROOT${AAS_CHUNK_INDICES:-}" in *"[TO FREEZ
 [[ "$AAS_MAX_OUTPUT_TOKENS" =~ ^[0-9]+$ && "$AAS_SEED_ROOT" =~ ^[0-9]+$ ]] || { echo "non_integer_frozen_value"; exit 2; }
 [ -f "$AAS_ISOLATION_EVIDENCE" ] || { echo "isolation_evidence_missing"; exit 2; }
 [ -f "$AAS_EGRESS_EVIDENCE" ] || { echo "egress_evidence_missing"; exit 2; }
+# Gate 6 evidence is PROVISIONAL until the lifecycle trial's real Apptainer argv is attached (notes section 9).
+# The lifecycle run therefore may accept provisional gate 6 evidence; a scored chunk NEVER may, and refuses the flag.
+PROVISIONAL_ARG=()
+if [ -n "${AAS_ALLOW_PROVISIONAL_GATE6:-}" ]; then
+  [ "${AAS_LIFECYCLE:-0}" = 1 ] || { echo "provisional_gate6_refused_in_scored_mode"; exit 2; }
+  [ "$AAS_ALLOW_PROVISIONAL_GATE6" = 1 ] || { echo "provisional_gate6_flag_must_be_1"; exit 2; }
+  PROVISIONAL_ARG=(--allow-provisional)
+  echo "WARNING: lifecycle run accepting PROVISIONAL gate 6 evidence (no argv comparison yet)"
+fi
 [ -n "${CUDA_VISIBLE_DEVICES:-}" ] || { echo "no_gpu_allocated_submit_with_gpus"; exit 2; }
 if [ "${AAS_FIRST_CHUNK:-0}" != 1 ]; then
   [ -n "${AAS_PRIOR_CHUNK_SUMMARY:-}" ] && [ -s "$AAS_PRIOR_CHUNK_SUMMARY" ] || { echo "prior_chunk_summary_missing"; exit 2; }
@@ -141,8 +151,8 @@ SOURCE_STATUS=$(git -C "$SOURCE" status --porcelain=v1)
 CHECKER="$SOURCE/docs/cluster/aider-pilot/06_check_evidence.py"
 [ -f "$CHECKER" ] || { echo "evidence_checker_missing"; exit 2; }
 # Gates 6 and 7: JSON evidence validated against this job's own hashes (fail closed).
-"$PYTHON" "$CHECKER" validate --file "$AAS_ISOLATION_EVIDENCE" --gate 6 --kinds dynamic   --task-sif-sha256 "$TASK_SIF_HASH" --patch-sha256 "$PATCH_HASH" --source-commit "$SOURCE_COMMIT"   --max-age-hours "$AAS_EVIDENCE_MAX_AGE_HOURS" --require-dynamic-checks --job-log-root "$FRESH/gate6" --expected-partition "$SLURM_JOB_PARTITION" --expected-manifest-sha256 "$MANIFEST_HASH" || { echo "isolation_evidence_invalid"; exit 3; }
-"$PYTHON" "$CHECKER" validate --file "$AAS_EGRESS_EVIDENCE" --gate 7 --kinds dynamic   --task-sif-sha256 "$TASK_SIF_HASH" --patch-sha256 "$PATCH_HASH" --source-commit "$SOURCE_COMMIT"   --max-age-hours "$AAS_EVIDENCE_MAX_AGE_HOURS" --require-dynamic-checks --job-log-root "$FRESH/gate7" --expected-partition "$SLURM_JOB_PARTITION" --expected-manifest-sha256 "$MANIFEST_HASH" || { echo "egress_evidence_invalid"; exit 3; }
+"$PYTHON" "$CHECKER" validate --file "$AAS_ISOLATION_EVIDENCE" --gate 6 --kinds dynamic   --task-sif-sha256 "$TASK_SIF_HASH" --patch-sha256 "$PATCH_HASH" --source-commit "$SOURCE_COMMIT"   --max-age-hours "$AAS_EVIDENCE_MAX_AGE_HOURS" --require-dynamic-checks --job-log-root "$FRESH/gate6" --expected-partition "$SLURM_JOB_PARTITION" --expected-gpu-type "$AAS_GPU_TYPE" --expected-manifest-sha256 "$MANIFEST_HASH" ${PROVISIONAL_ARG[@]+"${PROVISIONAL_ARG[@]}"} || { echo "isolation_evidence_invalid"; exit 3; }
+"$PYTHON" "$CHECKER" validate --file "$AAS_EGRESS_EVIDENCE" --gate 7 --kinds dynamic   --task-sif-sha256 "$TASK_SIF_HASH" --patch-sha256 "$PATCH_HASH" --source-commit "$SOURCE_COMMIT"   --max-age-hours "$AAS_EVIDENCE_MAX_AGE_HOURS" --require-dynamic-checks --job-log-root "$FRESH/gate7" --expected-partition "$SLURM_JOB_PARTITION" --expected-gpu-type "$AAS_GPU_TYPE" --expected-manifest-sha256 "$MANIFEST_HASH" || { echo "egress_evidence_invalid"; exit 3; }
 RUNNER_HASH=$(sha256sum "$SOURCE/docs/cluster/aider-pilot/06_run_pilot.py" | awk '{print $1}')
 AGENT_HASH=$(sha256sum "$SOURCE/environments/harbor_agent.py" | awk '{print $1}')
 export PYTHONPATH="$SOURCE"

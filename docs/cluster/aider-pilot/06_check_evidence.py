@@ -91,6 +91,7 @@ def validate_evidence(
     expected_partition: str | None = None,
     expected_manifest_sha256: str | None = None,
     allow_provisional: bool = False,
+    expected_gpu_type: str | None = None,
 ) -> list[str]:
     """Return a list of problems (empty = valid). ``required_checks``: names that must be present."""
     problems: list[str] = []
@@ -114,7 +115,7 @@ def validate_evidence(
         required_checks = DYNAMIC_REQUIRED.get(gate)
         problems += strict_problems(evidence, gate, job_log_root=job_log_root, expected_partition=expected_partition,
                                     expected_manifest_sha256=expected_manifest_sha256,
-                                    allow_provisional=allow_provisional)
+                                    allow_provisional=allow_provisional, expected_gpu_type=expected_gpu_type)
     if not isinstance(max_age_hours, (int, float)) or not math.isfinite(max_age_hours) or max_age_hours <= 0:
         problems.append("max_age_invalid")
     if required_checks and (not isinstance(checks, dict) or not set(required_checks) <= set(checks)):
@@ -285,7 +286,7 @@ def evidence_digest(evidence: dict[str, Any]) -> str:
 
 def strict_problems(evidence: dict[str, Any], gate: int, *, job_log_root: Path | None,
                     expected_partition: str | None, expected_manifest_sha256: str | None,
-                    allow_provisional: bool) -> list[str]:
+                    allow_provisional: bool, expected_gpu_type: str | None = None) -> list[str]:
     out: list[str] = []
     if evidence.get("checker") not in ALLOWED_CHECKERS.get(gate, frozenset()):
         out.append("checker_not_allowed")
@@ -311,6 +312,11 @@ def strict_problems(evidence: dict[str, Any], gate: int, *, job_log_root: Path |
         out.append("task_ids_missing")
     if not isinstance(detail.get("mounts"), list) or not detail["mounts"]:
         out.append("mounts_missing")
+    if expected_gpu_type is not None:
+        def norm(x: Any) -> str:
+            return str(x).lower().replace(" ", "").replace("-", "")
+        if not norm(expected_gpu_type) or norm(expected_gpu_type) not in norm(detail.get("gpu_name", "")):
+            out.append("gpu_type_mismatch")
     if expected_manifest_sha256 is not None and detail.get("manifest_sha256") != expected_manifest_sha256:
         out.append("manifest_sha256_mismatch")
     if expected_partition is not None and not (
@@ -425,6 +431,7 @@ def main(argv: list[str] | None = None) -> int:
                      help="also require the gate's mandatory dynamic check names (DYNAMIC_REQUIRED)")
     val.add_argument("--job-log-root", type=Path, help="dir holding <job_id>/job.log of the producer job")
     val.add_argument("--expected-partition")
+    val.add_argument("--expected-gpu-type", help="substring the recorded GPU name must contain (as AAS_GPU_TYPE)")
     val.add_argument("--expected-manifest-sha256")
     val.add_argument("--allow-provisional", action="store_true",
                      help="gate 6 without the lifecycle argv comparison (never use in the pilot sbatch)")
@@ -454,7 +461,7 @@ def main(argv: list[str] | None = None) -> int:
             patch_sha256=args.patch_sha256, source_commit=args.source_commit, max_age_hours=args.max_age_hours,
             strict=args.require_dynamic_checks, job_log_root=args.job_log_root,
             expected_partition=args.expected_partition, expected_manifest_sha256=args.expected_manifest_sha256,
-            allow_provisional=args.allow_provisional,
+            allow_provisional=args.allow_provisional, expected_gpu_type=args.expected_gpu_type,
         )
         if problems:
             print("evidence_invalid: " + ",".join(problems))
