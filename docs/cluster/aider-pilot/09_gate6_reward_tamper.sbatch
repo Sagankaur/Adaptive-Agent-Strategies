@@ -101,7 +101,8 @@ set +e
   --wheelhouse "$STAGE/aider-py311-4801425/wheelhouse"\
   --runtime-deps "$STAGE/aider-py311-4801425/harbor-runtime-deps"\
   --out "$AAS_EVIDENCE_OUT" --work "$OUT/work"\
-  --task-sif-sha256 "$TASK_SIF_HASH" --patch-sha256 "$PATCH_HASH" --source-commit "$SOURCE_COMMIT"\n  ${ARGV_ARGS[@]+"${ARGV_ARGS[@]}"}
+  --task-sif-sha256 "$TASK_SIF_HASH" --patch-sha256 "$PATCH_HASH" --source-commit "$SOURCE_COMMIT" \
+  ${ARGV_ARGS[@]+"${ARGV_ARGS[@]}"}
 RC=$?
 set -e
 echo "producer_exit=$RC"

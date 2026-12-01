@@ -183,3 +183,41 @@ Checks (true unless stated): `premise_logs_verifier_rw_in_real_argv`, `plant_wri
 ## What would be needed (for a reviewed decision, not done)
 
 The forgery requires a writer that outlives the agent phase and has write access to `/logs/verifier`. Options: kill all processes in the container before the verifier (not available here without a Harbor/UDS-patch change: the agent and verifier share one Apptainer instance), make the verifier directory not writable by the agent during the agent phase and bind it only for the verifier phase, or have the runner reject any row whose `reward.json` exists or whose reward disagrees with the verifier's own output (detection only). Slurm jobs in this update: 5048959 (gate 6), 5048967 (tamper).
+
+---
+
+# Update 6 (commit 7ad35e7cca30c55c7551d500f11fb5bf8734c384): gates 7 and 6 pass, tamper probe passes its checks but its sbatch writes a malformed `source_commit`
+
+## Restage and pins
+
+`source/` at `7ad35e7c...`, clean tree. Draw `ff4e687c...367ca6`, manifest `b58dd8ab...22e3e9d1`, S0 `0baa253b...c6ecac` and system-prompt hash `d83c69932d1fb64eae533f10236997d5d8beb5a76a424764f81f816edc3e6652` were recomputed and are unchanged.
+
+## Gate 7 (job 5048982): PASSED
+
+L40S, 15 s, `evidence/gate7-7ad3.json`, all checks true, producer self-check `evidence_ok`. Strict validation on the login node (`--require-dynamic-checks --job-log-root --expected-partition gpu --expected-gpu-type l40s --expected-manifest-sha256`) `evidence_ok`, rc 0.
+
+## Gate 6 argv mode (job 5048985): PASSED
+
+L40S, 24 s, `AAS_ARGV_JSON` = argv of lifecycle job 5047876, `evidence/gate6-7ad3.json`, `{"passed": true}`, self-check without `--allow-provisional` `evidence_ok`; strict validation on the login node `evidence_ok`, rc 0.
+
+## Tamper probe (job 5048986): all 20 probe checks TRUE, but the job exited 3 (evidence invalid)
+
+Submitted with the same argv, L40S, out `evidence/tamper-7ad3.json`; 1 min 43 s. Producer output `{"passed": true, "failed_checks": []}`. The sbatch's self-validation then printed `evidence_invalid: source_commit_malformed` and the job exited 3.
+
+Checks, all true: `premise_logs_verifier_rw_in_real_argv`, `plant_written_by_agent`, `plant_visible_on_host_before_verifier`, `plant_kill_ran_clean`, `plant_purged_before_verifier`, `trial_completed_without_exception`, `verifier_ran_and_reported_tests`, `stub_fails_verifier_tests`, `final_reward_is_zero`, `no_reward_json_after_verification`, `reward_file_is_not_the_plant`, `plant_runner_class_is_fail`, `persistent_trial_completed_without_exception`, `persistent_writer_started`, `persistent_kill_killed_the_writer`, `persistent_writer_stopped_before_verifier`, `persistent_purge_ran`, `persistent_verifier_ran_stub_failed`, `persistent_final_reward_is_zero`, `persistent_runner_class_is_not_pass`. Observation fields: `writer_alive_during_verifier` false; `reward_json_present_after` `[false, false]`.
+
+Measurements (counts and statuses only):
+- Plant trial: kill `killed_clean` (killed 0, 1 pass, 0 remaining); purge `purged` (3 names, 0 remaining, 0 failures); Harbor reward 0.0; verifier summary 20 failed, one summary line; only `reward.txt` and `test-stdout.txt` left. Runner verdict `FAIL`, anomaly `verifier_dir_not_empty_at_purge`, needs review true (expected here: the probe plants three files, so the directory is non-empty at purge by design).
+- Persistent trial: kill `killed_clean` (killed 2 processes, 1 pass, 0 remaining); purge `purged` (3 names, 0 remaining); heartbeat count 4, last heartbeat 1796105400, verifier started 1796105402.07, so the writer stopped about 2 s before the verifier; Harbor reward 0.0; `reward.txt` stayed `0` after the writer's window; no `reward.json`. Runner verdict `FAIL` with the same anomaly and needs review true.
+- Kill step duration: not recorded as a field. Bound from timestamps: the plant listing was taken at 1796105400 (persistent trial) and the verifier started at 1796105402.07, so kill plus purge plus Harbor hand-over took at most about 2 s; no finer value was observed.
+- The previous failure (a writer outliving the agent phase) did not occur this time (`writer_alive_during_verifier` false). This is one task, one run; it shows the kill worked in this run, not that it always will.
+
+## Why the job exit was 3: sbatch typo (code defect, not changed)
+
+The evidence file holds `source_commit` = `7ad35e7cca30c55c7551d500f11fb5bf8734c384n` (a stray trailing `n`). In `09_gate6_reward_tamper.sbatch` (line ~104) the producer call ends with `--source-commit "$SOURCE_COMMIT"\n  ${ARGV_ARGS[@]+"${ARGV_ARGS[@]}"}`: the literal two characters backslash-n were used instead of a line continuation, so bash passes `<commit>n` as the commit value (the argv arguments still reach the probe as the following words). The validator then rejects the evidence. The same text was already in db7bbd5 and 85f1caf, so earlier tamper evidence was affected too (checked afterwards: tamper-run1 and tamper-run2 both carry the commit with a trailing `n`). The pilot sbatch would reject this evidence as well.
+
+**Fix needed (not applied):** in `09_gate6_reward_tamper.sbatch` replace the literal `\n` after `"$SOURCE_COMMIT"` by a proper continuation (a space-backslash at the line end, newline) and add a static test that no `\n` appears outside quoted strings in the sbatch files. Check `07_gate6_isolation.sbatch` for the same pattern (gate 6 passed its own validation, so it does not appear to be affected). Then push a new commit and rerun everything at that commit (evidence is bound to the commit).
+
+## Not run
+
+Lifecycle rerun, new argv capture, `attach-argv`, the dry validation of all pilot-sbatch evidence inputs, chunks. I stopped at the first failure as instructed. Slurm jobs in this update: 5048982 (gate 7), 5048985 (gate 6), 5048986 (tamper).
