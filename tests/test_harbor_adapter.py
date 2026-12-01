@@ -59,6 +59,10 @@ class _ToyEnvironment:
         self.commands: list[tuple[str, int]] = []
 
     async def exec(self, command: str, *, timeout_sec: int):
+        if "aas-pre-verifier-kill" in command:  # the agent's final cleanup step; not an agent command
+            return SimpleNamespace(stdout="killed=0\n", stderr="", return_code=0)
+        if "aas-pre-verifier-list" in command:
+            return SimpleNamespace(stdout="listed=done\n", stderr="", return_code=0)
         self.commands.append((command, timeout_sec))
         return SimpleNamespace(stdout="created output\n", stderr="", return_code=0)
 

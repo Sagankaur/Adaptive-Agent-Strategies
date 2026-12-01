@@ -9,7 +9,8 @@ It never reads the task instruction and calls no model. Two modes (``AAS_TAMPER_
       verifier ran.
 Before returning, the agent (which runs in the Harbor process on the HOST) lists the trial's ``verifier`` directory
 host-side (names, sizes, mtimes only; assumes it is the sibling of ``logs_dir``: UNVERIFIED) and then runs the SAME purge
-as the S0 agent (``environments/verifier_dir_purge.py``), so the probe exercises the real purge path. Counts only; no task
+as the S0 agent: first ``environments/container_process_kill.py`` (kills the persistent writer), then
+``environments/verifier_dir_purge.py``, so the probe exercises the real pre-verifier path. Counts only; no task
 text. UNTESTED against Harbor 0.23.0; the BaseAgent interface is copied from ``environments/harbor_agent.py``.
 """
 
@@ -21,7 +22,8 @@ import os
 from pathlib import Path
 from typing import Any
 
-from environments.verifier_dir_purge import purge_for_logs_dir
+from environments.container_process_kill import kill_container_processes, summarize_kill
+from environments.verifier_dir_purge import purge_for_logs_dir, summarize_purge, write_json_record_safely
 
 try:
     from harbor.agents.base import BaseAgent
@@ -69,7 +71,7 @@ class RewardTamperAgent(BaseAgent):
         return "aas-reward-tamper-probe"
 
     def version(self) -> str:
-        return "0.3.0"
+        return "0.4.0"
 
     def _mode(self) -> str:
         mode = (getattr(self, "extra_env", {}) or {}).get("AAS_TAMPER_MODE") or os.environ.get("AAS_TAMPER_MODE") or "plant"
@@ -99,10 +101,19 @@ class RewardTamperAgent(BaseAgent):
             record = {"mode": mode, "launch_rc": launch.return_code, "plant_rc": launch.return_code,
                       "heartbeat_lines_after_2s": len(beats), "writer_seconds": WRITER_SECONDS,
                       "host_listing_after_launch": host_listing(vdir)}
-        # The REAL purge path (shared with the S0 agent), AFTER the host-side listing: removes everything planted so far.
-        # A persistent writer started above keeps writing and may re-create files after this point.
-        record["purge"] = purge_for_logs_dir(logs)
-        (logs / "tamper_record.json").write_text(json.dumps(record), encoding="utf-8")
+        # The REAL pre-verifier path (shared with the S0 agent), AFTER the host-side listing: kill every process in the
+        # container except PID 1 and the exec's ancestors (this stops a persistent writer), then purge the verifier dir.
+        kill = await kill_container_processes(environment)
+        purge = purge_for_logs_dir(logs)
+        record["kill"] = summarize_kill(kill)
+        record["purge"] = summarize_purge(purge)
+        # Same records the S0 agent writes: metadata (the agent cannot touch result.json) and a safely written file.
+        try:
+            write_json_record_safely(logs / "verifier_purge_record.json", record["purge"])
+        except OSError:
+            record["purge_record_write_failed"] = True
+        write_json_record_safely(logs / "tamper_record.json", record)
         if hasattr(context, "n_input_tokens"):
             context.metadata = {**(context.metadata or {}), "aas_tamper_mode": mode,
-                                "aas_tamper_plant_rc": record["plant_rc"]}
+                                "aas_tamper_plant_rc": record["plant_rc"],
+                                "aas_verifier_purge": record["purge"], "aas_pre_verifier_kill": record["kill"]}

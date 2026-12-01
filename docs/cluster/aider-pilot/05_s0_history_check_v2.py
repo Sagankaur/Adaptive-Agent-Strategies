@@ -481,6 +481,8 @@ async def run_conversation(
         "AAS_SEED_ROOT": str(SEED_ROOT),
         "AAS_MODEL_TIMEOUT_S": "180",
         "AAS_CHECK_RUN_VISIBLE_TESTS": "",
+        # Synthetic environment with no shell and no verifier: the agent's pre-verifier kill/purge step does not apply.
+        "AAS_PRE_VERIFIER_CLEANUP": "0",
     }
     agent = HarborStrategyAgent(logs_dir=log_dir, model_name=MODEL, extra_env=agent_env)
     if not getattr(agent, "extra_env", None):  # fallback BaseAgent (no Harbor installed) drops kwargs

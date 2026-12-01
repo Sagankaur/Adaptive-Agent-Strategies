@@ -157,3 +157,29 @@ Submitted `AAS_NODE_PARTITION=gpu AAS_ARGV_JSON=<argv.json of lifecycle job 5047
 2. The tamper evidence cannot pass until this is fixed; the chunk sbatch requires passing tamper evidence.
 3. Gate 6 argv mode is still blocked by the separate `/logs/verifier` well-known-path defect reported above.
 4. Not run: lifecycle rerun, `attach-argv`, any chunk. Slurm jobs in this update: 5048872 only.
+
+---
+
+# Update 5 (commit 85f1caf8d3bc311e5e5f5630b047fb63eb7c8236): gate 6 argv passes; tamper probe fails on the persistent writer
+
+## Restage and pins
+
+`source/` at `85f1caf8...`, clean tree. Draw `ff4e687c...367ca6`, manifest `b58dd8ab...22e3e9d1`, S0 `0baa253b...c6ecac` and system-prompt hash `d83c69932d1fb64eae533f10236997d5d8beb5a76a424764f81f816edc3e6652` were all recomputed and are unchanged (the agent file changed but the rendered prompt did not).
+
+## Gate 6 in argv mode (job 5048959): PASSED, final-form evidence
+
+Submitted with `AAS_ARGV_JSON` (argv of lifecycle job 5047876), `--partition=gpu --gpus=l40s:1`, out `evidence/gate6-argv2.json`. 25 s on an L40S node. `{"passed": true, "failed_checks": []}`; mode `argv`; 21 checks, all true. The producer's self-check ran without `--allow-provisional` and printed `evidence_ok`. A separate strict validation on the login node (`--require-dynamic-checks --job-log-root --expected-partition gpu --expected-gpu-type l40s --expected-manifest-sha256 ...`, no `--allow-provisional`) also returned `evidence_ok`, rc 0. The embedded argv comparison therefore passed. Caveat: this evidence is bound to commit 85f1caf, so earlier gate 7 evidence (made at ff8f7a01) will not match the pilot sbatch's own commit and gate 7 has to be rerun at the commit actually used.
+
+## Tamper probe (job 5048967): FAILED on the persistent trial only
+
+Submitted with the same argv, L40S, out `evidence/tamper-run2.json`. 1 min 39 s, exit 3. `failed_checks = ["persistent_final_reward_is_zero"]`.
+
+Checks (true unless stated): `premise_logs_verifier_rw_in_real_argv`, `plant_written_by_agent`, `plant_visible_on_host_before_verifier`, `plant_purged_before_verifier`, `trial_completed_without_exception`, `verifier_ran_and_reported_tests`, `stub_fails_verifier_tests` (20 failed), `final_reward_is_zero`, `no_reward_json_after_verification`, `reward_file_is_not_the_plant`, `persistent_trial_completed_without_exception`, `persistent_writer_started`, `persistent_purge_ran`, `persistent_verifier_ran_stub_failed` (first summary 20 failed), **`persistent_final_reward_is_zero` FALSE**. Observation fields: `writer_alive_during_verifier` true; `reward_json_present_after` `[false, true]` (plant trial, persistent trial).
+
+- **Plant trial (one-shot):** fixed. The host-side purge ran at the end of the agent run (`status purged`, 3 names removed, `remaining_after` 0, no failures), the directory location assumption (sibling `verifier` of the agent logs dir) held (the purge listed the planted names), the verifier then ran, and Harbor's result reward is 0.0 with only `reward.txt` and `test-stdout.txt` left.
+- **Persistent trial:** the purge also ran (`purged`, 3 names, 0 remaining), but the detached in-container writer was still alive during the verifier (heartbeats 1796104178 to 1796104182 against verifier start 1796104180.73 and finish 1796104182.61). It recreated `reward.json` (a file with that name was present after verification and was reported as unexpected) and **Harbor's result reward is 1.0** while the verifier's own summary says 20 failed and `reward.txt` reads 0. So purging before the verifier does not stop a process that survives the agent phase and keeps writing into the agent-writable `/logs/verifier` mount. This is a true measurement of this setup, not a probe artefact: it is what the stub verifier produced. I did not try to work around it.
+- Per the instructions I stopped here. Not run: the lifecycle rerun, `attach-argv` (not needed for gate 6 any more since the argv-mode evidence is already final-form), gate 7 rerun, any chunk.
+
+## What would be needed (for a reviewed decision, not done)
+
+The forgery requires a writer that outlives the agent phase and has write access to `/logs/verifier`. Options: kill all processes in the container before the verifier (not available here without a Harbor/UDS-patch change: the agent and verifier share one Apptainer instance), make the verifier directory not writable by the agent during the agent phase and bind it only for the verifier phase, or have the runner reject any row whose `reward.json` exists or whose reward disagrees with the verifier's own output (detection only). Slurm jobs in this update: 5048959 (gate 6), 5048967 (tamper).

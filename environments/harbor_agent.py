@@ -39,7 +39,8 @@ except ImportError:  # Keep project modules importable without the optional Harb
         def version(self) -> str:
             return "0.1.0"
 
-from environments.verifier_dir_purge import purge_for_logs_dir
+from environments.container_process_kill import kill_container_processes, summarize_kill
+from environments.verifier_dir_purge import purge_for_logs_dir, summarize_purge, write_json_record_safely
 from llm.async_openai_compatible import AsyncChatResponse, AsyncOpenAICompatibleModel
 from strategy_schema.model import Check, Probe, Strategy
 
@@ -138,6 +139,10 @@ SYSTEM_PROMPT_SUFFIX = (
 def render_system_prompt(strategy: Strategy) -> str:
     """Exact system prompt sent to the model (hashed by the pilot runner)."""
     return strategy.render() + SYSTEM_PROMPT_SUFFIX
+
+
+class HarborPreVerifierKillError(RuntimeError):
+    """The in-container process kill before the verifier failed or left processes running (fail closed)."""
 
 
 class HarborVerifierPurgeError(RuntimeError):
@@ -394,14 +399,12 @@ class HarborStrategyAgent(BaseAgent):
                 "aas_context_limit": self._context_limit,
                 "aas_token_count_routes": dict(TOKEN_COUNT_ROUTES),
                 "aas_verifier_purge": self._purge_summary(),
+                "aas_pre_verifier_kill": summarize_kill(getattr(self, "_kill", None)),
             }
 
     def _purge_summary(self) -> dict[str, Any] | None:
         purge = getattr(self, "_purge", None)
-        if purge is None:
-            return None
-        return {"status": purge["status"], "count": purge["count"], "names": purge["names"],
-                "remaining_after": purge["remaining_after"], "failure_count": len(purge["failures"])}
+        return None if purge is None else summarize_purge(purge)
 
     def _purge_verifier_dir(self) -> None:
         """Purge the host-side trial verifier dir (counts and names only) and write ``verifier_purge_record.json`` next to the
@@ -409,7 +412,8 @@ class HarborStrategyAgent(BaseAgent):
         self._purge = purge_for_logs_dir(self.logs_dir)
         try:
             Path(self.logs_dir).mkdir(parents=True, exist_ok=True)
-            (Path(self.logs_dir) / "verifier_purge_record.json").write_text(json.dumps(self._purge_summary()), encoding="utf-8")
+            # /logs/agent is agent-writable: never follow a planted symlink or block on a planted FIFO.
+            write_json_record_safely(Path(self.logs_dir) / "verifier_purge_record.json", self._purge_summary())
         except OSError:
             self._purge = {**self._purge, "status": "failed", "failures": self._purge["failures"] + [
                 {"name": "<record>", "error": "OSError"}]}
@@ -445,11 +449,28 @@ class HarborStrategyAgent(BaseAgent):
                 self._outcome = f"error:{type(exc).__name__}"
             raise
         finally:
-            # Before Harbor's verifier starts: remove anything the agent put into the host-side verifier dir
-            # (a planted reward.json would be preferred over the verifier's reward.txt; see verifier_dir_purge.py).
-            self._purge_verifier_dir()
+            # Before Harbor's verifier starts: (1) kill every process in the container except PID 1 and the exec's own
+            # ancestors (a detached writer would outlive the purge, see container_process_kill.py), then (2) remove
+            # anything the agent put into the host-side verifier dir (a planted reward.json would be preferred over the
+            # verifier's reward.txt, see verifier_dir_purge.py).
+            # AAS_PRE_VERIFIER_CLEANUP=0 exists only for the synthetic diagnostics (05_s0_history_check_v2.py), whose mock
+            # environment has no shell and no verifier; the pilot never sets it, and the runner requires both records.
+            if self._setting("AAS_PRE_VERIFIER_CLEANUP", "1") != "0":
+                try:
+                    self._kill = await kill_container_processes(environment)
+                except Exception as exc:  # noqa: BLE001 - never mask the original exception; the record fails closed
+                    self._kill = {"status": "kill_failed", "killed": 0, "remaining": None, "passes": 0, "exec_rc": [],
+                                  "remaining_names": {}, "error": type(exc).__name__}
+                self._purge_verifier_dir()
             self._publish_context(context)
-        if self._purge["status"] == "failed":  # reached only without another exception; fail closed
+        # Reached only without another exception; fail closed (the runner also classifies UNSCORED_PROTOCOL).
+        if getattr(self, "_kill", None) is None:
+            return
+        if self._kill["status"] != "killed_clean":
+            self._outcome = "error:HarborPreVerifierKillError"
+            self._publish_context(context)
+            raise HarborPreVerifierKillError(f"pre-verifier process kill: {self._kill['status']}")
+        if self._purge["status"] == "failed":
             self._outcome = "error:HarborVerifierPurgeError"
             self._publish_context(context)
             raise HarborVerifierPurgeError("verifier directory purge failed")

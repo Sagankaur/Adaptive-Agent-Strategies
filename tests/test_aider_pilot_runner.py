@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -43,9 +44,19 @@ def _step(action, seed=1, **extra):
     return row
 
 
+DEFAULT_KILL = {"status": "killed_clean", "killed": 0, "remaining": 0, "passes": 1, "exec_rc": [0, 0],
+                "remaining_names": {}, "error": None}
+
+
 def make_job(jobs_dir: Path, *, steps, reward=None, exc=None, exc_msg="", with_trial=True, verifier_stdout=None,
-             purge="default", extra_verifier_files=()):
-    """Write a fake Harbor job layout. Contains deliberately secret-looking text to test sanitation."""
+             purge="default", purge_where="both", purge_file=None, kill="default", extra_verifier_files=()):
+    """Write a fake Harbor job layout. Contains deliberately secret-looking text to test sanitation.
+
+    The purge/kill records follow what the S0 agent publishes: the authoritative copy in result.json
+    (agent_result.metadata) and a convenience file in <trial>/agent. ``purge``: "default" | "ABSENT" | dict of fields
+    overriding the default record (device/inode/path of the real verifier dir are filled in); ``purge_where``: "both" |
+    "meta" | "file"; ``purge_file``: different content for the file copy; ``kill``: "default" | "ABSENT" | overrides.
+    """
     job = jobs_dir / "job-1"
     job.mkdir(parents=True)
     (job / "result.json").write_text("{}")
@@ -58,24 +69,35 @@ def make_job(jobs_dir: Path, *, steps, reward=None, exc=None, exc_msg="", with_t
         trial["verifier_result"] = {"rewards": {"reward": reward}}
     if exc:
         trial["exception_info"] = {"exception_type": exc, "exception_message": exc_msg}
-    (trial_dir / "result.json").write_text(json.dumps(trial))
+    vdir = trial_dir / "verifier"
     if reward is not None and verifier_stdout != "ABSENT":
         # Real layout (cluster lifecycle trial): <trial>/verifier/{reward.txt,test-stdout.txt}; default text is
         # consistent with the reward. Pass verifier_stdout="ABSENT" or custom text to test the tamper defence.
-        (trial_dir / "verifier").mkdir()
-        (trial_dir / "verifier" / "reward.txt").write_text(f"{reward}" + chr(10))
+        vdir.mkdir()
+        (vdir / "reward.txt").write_text(f"{reward}" + chr(10))
         default = ("=========================== 15 passed in 0.12s ===========================" + chr(10) if reward >= 1.0 else
                    "========================= 1 failed, 15 passed in 0.12s =========================" + chr(10))
-        (trial_dir / "verifier" / "test-stdout.txt").write_text(default if verifier_stdout is None else verifier_stdout)
+        (vdir / "test-stdout.txt").write_text(default if verifier_stdout is None else verifier_stdout)
+    for name in extra_verifier_files:
+        vdir.mkdir(exist_ok=True)
+        (vdir / name).write_text('{"reward": 1}')
     logs = trial_dir / "agent"
     logs.mkdir()
-    # The S0 agent writes this record (counts and names only) after purging the host-side verifier dir.
-    if purge != "ABSENT":
-        rec = {"status": "purged", "count": 0, "names": [], "remaining_after": 0, "failure_count": 0} if purge == "default" else purge
-        (logs / "verifier_purge_record.json").write_text(json.dumps(rec))
-    for name in extra_verifier_files:
-        (trial_dir / "verifier").mkdir(exist_ok=True)
-        (trial_dir / "verifier" / name).write_text('{"reward": 1}')
+    identity = {}
+    if vdir.is_dir():
+        st = os.lstat(vdir)
+        identity = {"dir_dev": st.st_dev, "dir_ino": st.st_ino, "resolved_path": os.path.realpath(vdir)}
+    base_rec = {"status": "purged", "count": 0, "names": [], "remaining_after": 0, "failure_count": 0, **identity}
+    rec = None if purge == "ABSENT" else (base_rec if purge == "default" else {**base_rec, **purge})
+    metadata = {}
+    if rec is not None and purge_where in ("both", "meta"):
+        metadata["aas_verifier_purge"] = rec
+    if kill != "ABSENT":
+        metadata["aas_pre_verifier_kill"] = DEFAULT_KILL if kill == "default" else {**DEFAULT_KILL, **kill}
+    trial["agent_result"] = {"metadata": metadata}
+    if rec is not None and purge_where in ("both", "file"):
+        (logs / "verifier_purge_record.json").write_text(json.dumps(purge_file if purge_file is not None else rec))
+    (trial_dir / "result.json").write_text(json.dumps(trial))
     (logs / "aas_steps.jsonl").write_text("".join(json.dumps(s) + "\n" for s in steps))
 
 

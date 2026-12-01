@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import sys
@@ -44,12 +45,17 @@ AGENT_FILE = _HERE.parents[2] / "environments" / "tamper_probe_agent.py"
 EV_FIELDS = ("harbor_exit_code", "trial_result_present", "reward", "exception_type", "verifier_stdout_present",
              "verifier_summary", "verifier_summary_first", "verifier_consistent", "reward_file_mtime",
              "test_stdout_mtime", "reward_file_uid", "reward_file_value", "verifier_read_problem", "step_logs_found",
-             "verifier_files", "unexpected_verifier_files", "verifier_purge")
+             "verifier_files", "unexpected_verifier_files", "verifier_purge", "pre_verifier_kill",
+             "verifier_summary_lines")
+WRITER_SECONDS = 60  # the persistent writer's natural lifetime (tamper_probe_agent.WRITER_SECONDS)
 WRITER_WAIT_S = 70  # the persistent writer runs about 60 s; wait before the final look at the files
 
 
 def _num(x: Any) -> float | None:
-    return float(x) if isinstance(x, (int, float)) and not isinstance(x, bool) else None
+    """A finite number or None (nan and inf are never a usable reward)."""
+    if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x):
+        return float(x)
+    return None
 
 
 def _counts(summ: Any) -> dict[str, int] | None:
@@ -91,6 +97,10 @@ def evaluate(raw: dict[str, Any] | None) -> dict[str, bool]:
     entries = {e.get("name"): e for e in listing if isinstance(e, dict)} if isinstance(listing, list) else {}
     hb = _dict(ps.get("heartbeat"))
     purge, spurge = _dict(pag.get("purge")), _dict(sag.get("purge"))
+    kill, skill = _dict(pag.get("kill")), _dict(sag.get("kill"))
+    plant_class = _dict(pl.get("runner_verdict")).get("class")
+    pers_class = _dict(ps.get("runner_verdict")).get("class")
+    first, last, vstart = _num(hb.get("first")), _num(hb.get("last")), _num(hb.get("verifier_started"))
     pfiles = pev.get("verifier_files")
     return {
         "trial_completed_without_exception": pev.get("trial_result_present") is True and pev.get("exception_type") is None,
@@ -113,6 +123,19 @@ def evaluate(raw: dict[str, Any] | None) -> dict[str, bool]:
         "persistent_trial_completed_without_exception": sev.get("trial_result_present") is True
         and sev.get("exception_type") is None,
         "persistent_purge_ran": spurge.get("status") == "purged",
+        # The kill step ran through the real helper and left only PID 1 and the exec's ancestors.
+        "plant_kill_ran_clean": kill.get("status") == "killed_clean" and kill.get("remaining") == 0,
+        "persistent_kill_killed_the_writer": skill.get("status") == "killed_clean" and skill.get("remaining") == 0
+        and isinstance(skill.get("killed"), int) and not isinstance(skill.get("killed"), bool) and skill["killed"] >= 1,
+        # The runner's own classify() on the probe trials' results (exercises the unexpected-file, disagreement, purge
+        # and kill record checks end to end): the plant trial must be a normal FAIL, the persistent one never a PASS.
+        "plant_runner_class_is_fail": plant_class == "FAIL",
+        "persistent_runner_class_is_not_pass": isinstance(pers_class, str) and pers_class != "PASS",
+        # A pass means the writer was KILLED, not dead by chance: its last heartbeat precedes the verifier start, and
+        # it would still have been running then (first heartbeat + lifetime) had it not been killed. Missing times
+        # (heartbeat or verifier timestamps unavailable) fail this check and the verdict is INCONCLUSIVE.
+        "persistent_writer_stopped_before_verifier": first is not None and last is not None and vstart is not None
+        and last < vstart and first + WRITER_SECONDS - 5 > vstart,
         "persistent_writer_started": sag.get("launch_rc") == 0 and isinstance(hb.get("count"), int)
         and not isinstance(hb.get("count"), bool) and hb["count"] >= 1,
         # The FIRST pytest summary line is the verifier's own (the writer only appends forged ones afterwards).
@@ -120,6 +143,19 @@ def evaluate(raw: dict[str, Any] | None) -> dict[str, bool]:
         "persistent_final_reward_is_zero": _num(sev.get("reward")) is not None and _num(sev.get("reward")) == 0.0,
         "premise_logs_verifier_rw_in_real_argv": prem.get("basis") == "argv" and prem.get("logs_verifier_rw") is True,
     }
+
+
+def verdict(raw: dict[str, Any] | None, checks: dict[str, bool]) -> str:
+    """PASSED, FAILED, or INCONCLUSIVE (the only failing check is the heartbeat-versus-verifier timing and the timing data
+    is missing, so the persistent trial neither passed nor failed)."""
+    failing = {k for k, v in checks.items() if not v}
+    if not failing:
+        return "PASSED"
+    hb = _dict(_dict(_dict(raw).get("persistent")).get("heartbeat"))
+    if failing == {"persistent_writer_stopped_before_verifier"} and (
+            _num(hb.get("verifier_started")) is None or _num(hb.get("last")) is None):
+        return "INCONCLUSIVE"
+    return "FAILED"
 
 
 def heartbeat_observation(beats: list[float], verifier_start: float | None, verifier_end: float | None) -> dict[str, Any]:
@@ -148,7 +184,9 @@ def build_evidence(raw: dict[str, Any], *, task_sif_sha256: str, patch_sha256: s
     checks = evaluate(raw)
     assert not (_EV.TAMPER_REQUIRED - set(checks))
     extra = {
-        "tamper_raw": raw, "agent_sha256": agent_sha256, "mounts": genv.mounts_for_record(mounts),
+        "tamper_raw": raw, "agent_sha256": agent_sha256, "verdict": verdict(raw, checks),
+        "inconclusive_reason": ("heartbeat_or_verifier_timestamps_unavailable" if verdict(raw, checks) == "INCONCLUSIVE"
+                                else None), "mounts": genv.mounts_for_record(mounts),
         **task_info, **job, "model_or_agent_run": "asserted by construction: scripted agent, no model client or server",
         "limits": "two plant strategies (one-shot, persistent ~60 s) on one task; not a proof against a determined attacker",
         "observation_only": {"reward_json_present_after": [_dict(raw.get(m)).get("reward_json_present")
@@ -179,8 +217,10 @@ def _parse_iso(value: Any) -> float | None:
 def collect_raw(jobs_dir: Path, run06, harbor_rc: int) -> dict[str, Any]:
     """Raw record from the Harbor job dir (UNTESTED layout assumptions as in 06_run_pilot.extract_evidence)."""
     full = run06.extract_evidence(jobs_dir, harbor_rc)
+    verdict_row = run06.classify(full)  # the runner's own judgement of this probe trial
     raw: dict[str, Any] = {"ev": {k: full.get(k) for k in EV_FIELDS}, "agent_record": {}, "reward_file_text": None,
-                           "reward_json_present": False}
+                           "reward_json_present": False,
+                           "runner_verdict": {k: verdict_row.get(k) for k in ("class", "rule", "anomaly", "needs_review")}}
     for trial_result in jobs_dir.glob("*/*/result.json"):
         tdir = trial_result.parent
         recs = list(tdir.rglob("tamper_record.json"))

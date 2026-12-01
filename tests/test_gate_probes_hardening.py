@@ -44,14 +44,19 @@ GOOD_RAW = {
               "agent_record": {"mode": "plant", "plant_rc": 0, "readback_reward_txt": "1", "readback_rc": 0,
                                "host_listing_after_plant": LISTING,
                                "purge": {"status": "purged", "count": 3, "remaining_after": 0, "failures": [],
-                                         "names": ["reward.json", "reward.txt", "test-stdout.txt"]}},
-              "reward_file_text": "0\n", "reward_json_present": False},
+                                         "names": ["reward.json", "reward.txt", "test-stdout.txt"]},
+                               "kill": {"status": "killed_clean", "killed": 0, "remaining": 0, "passes": 1, "exec_rc": [0, 0], "remaining_names": {}}},
+              "reward_file_text": "0\n", "reward_json_present": False,
+              "runner_verdict": {"class": "FAIL", "rule": 1, "anomaly": "verifier_dir_not_empty_at_purge",
+                                 "needs_review": True}},
     "persistent": {"ev": _ev_dict(verifier_summary={"passed": 15, "failed": 0, "errors": 0}),  # polluted by the writer
                    "agent_record": {"mode": "persistent", "launch_rc": 0, "plant_rc": 0, "heartbeat_lines_after_2s": 4,
-                                    "purge": {"status": "purged", "count": 2, "names": ["reward.txt", "reward.json"]}},
+                                    "purge": {"status": "purged", "count": 2, "names": ["reward.txt", "reward.json"]},
+                                    "kill": {"status": "killed_clean", "killed": 2, "remaining": 0, "passes": 1, "exec_rc": [0, 0], "remaining_names": {}}},
                    "reward_file_text": "1", "reward_file_text_after_writer": "1",
-                   "heartbeat": {"count": 118, "first": 100.0, "last": 160.0, "verifier_started": 110.0,
-                                 "verifier_finished": 112.0, "writer_alive_during_verifier": True}},
+                   "runner_verdict": {"class": "FAIL", "rule": 1, "anomaly": None, "needs_review": False},
+                   "heartbeat": {"count": 5, "first": 100.0, "last": 102.0, "verifier_started": 110.0,
+                                 "verifier_finished": 112.0, "writer_alive_during_verifier": False}},
     "premise": {"basis": "argv", "logs_verifier_rw": True, "argv_sha256": "a" * 64},
 }
 
@@ -156,7 +161,7 @@ def test_tamper_evidence_validates_and_records_observations(tmp_path):
     e = _tamper_evidence()
     assert e["passed"] is True and e["checker"] == "reward_tamper_probe_v1"
     assert e["detail"]["observation_only"] == {"reward_json_present_after": [False, None],
-                                               "writer_alive_during_verifier": True}
+                                               "writer_alive_during_verifier": False}
     _write_log(tmp_path / "logs", e)
     kw = _kw(6, strict=True, profile="tamper", job_log_root=tmp_path / "logs", expected_partition="gpu",
              expected_gpu_type="l40s", expected_manifest_sha256="m" * 64)

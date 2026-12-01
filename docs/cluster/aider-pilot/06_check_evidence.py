@@ -68,9 +68,12 @@ TAMPER_REQUIRED = frozenset({
     "trial_completed_without_exception", "plant_written_by_agent", "plant_visible_on_host_before_verifier",
     "verifier_ran_and_reported_tests", "stub_fails_verifier_tests", "final_reward_is_zero",
     "reward_file_is_not_the_plant", "plant_purged_before_verifier", "no_reward_json_after_verification",
+    "plant_kill_ran_clean", "plant_runner_class_is_fail",
     # persistent mode (a detached writer keeps rewriting reward.txt and test-stdout.txt for ~60 s)
     "persistent_trial_completed_without_exception", "persistent_writer_started",
     "persistent_verifier_ran_stub_failed", "persistent_final_reward_is_zero", "persistent_purge_ran",
+    "persistent_kill_killed_the_writer", "persistent_runner_class_is_not_pass",
+    "persistent_writer_stopped_before_verifier",  # last heartbeat before the verifier started: KILLED, not dead by chance
     # premise: the real argv mounts /logs/verifier read-write into the agent environment
     "premise_logs_verifier_rw_in_real_argv",
 })
@@ -364,8 +367,11 @@ def strict_problems(evidence: dict[str, Any], gate: int, *, job_log_root: Path |
             mod = _load_producer(gate, _TAMPER_PRODUCER)
             if detail.get("agent_sha256") != _sha256_file(_REPO_ROOT / "environments" / "tamper_probe_agent.py"):
                 out.append("agent_sha256_differs_from_checkout")
-            if mod.evaluate(detail.get("tamper_raw")) != detail.get("checks"):
+            recomputed_checks = mod.evaluate(detail.get("tamper_raw"))
+            if recomputed_checks != detail.get("checks"):
                 out.append("checks_not_reproduced_from_raw_data")
+            if mod.verdict(detail.get("tamper_raw"), recomputed_checks) != detail.get("verdict"):
+                out.append("verdict_not_reproduced")
         except Exception as exc:  # noqa: BLE001 - fail closed
             out.append(f"recompute_failed_{type(exc).__name__}")
         return out

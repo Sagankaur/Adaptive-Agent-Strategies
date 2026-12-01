@@ -27,6 +27,7 @@ import importlib.util
 import json
 import os
 import re
+import math
 import shutil
 import stat
 import statistics
@@ -159,6 +160,11 @@ _PYTEST_COUNT = re.compile(r"(\d+) (passed|failed|errors?|skipped|xfailed|xpasse
 MAX_VERIFIER_OUTPUT_BYTES = 4 * 1024 * 1024
 
 
+def count_pytest_summary_lines(text: str) -> int:
+    """Number of ``=== ... in Xs ===`` summary-looking lines (more than one means a forged or odd output)."""
+    return sum(1 for line in text.splitlines() if _PYTEST_SUMMARY.match(line.strip()))
+
+
 def parse_pytest_summary(text: str, which: str = "last") -> dict[str, int] | None:
     """Counts from the LAST (or ``which="first"``) pytest summary line (``=== 1 failed, 15 passed in 0.5s ===``); None if absent.
 
@@ -233,7 +239,9 @@ def verifier_output_check(trial_dir: Path) -> dict[str, Any]:
     out: dict[str, Any] = {"verifier_stdout_present": False, "verifier_summary": None, "verifier_summary_first": None,
                            "verifier_consistent": False, "reward_file_mtime": None, "test_stdout_mtime": None,
                            "reward_file_uid": None, "reward_file_value": None, "verifier_read_problem": None,
-                           "verifier_files": [], "unexpected_verifier_files": [], "verifier_purge": None}
+                           "verifier_files": [], "unexpected_verifier_files": [], "verifier_purge_file": None,
+                           "verifier_summary_lines": 0, "reward_file_nonfinite": False, "verifier_dir_dev": None,
+                           "verifier_dir_ino": None, "verifier_dir_realpath": None}
     vdir = trial_dir / "verifier"
     stdout, reward = vdir / "test-stdout.txt", vdir / "reward.txt"
     problems: list[str] = []
@@ -247,9 +255,13 @@ def verifier_output_check(trial_dir: Path) -> dict[str, Any]:
         except OSError:
             pass
         try:
-            out["reward_file_value"] = float(rdata.decode("utf-8", "replace").strip())
+            value = float(rdata.decode("utf-8", "replace").strip())
         except ValueError:
-            out["reward_file_value"] = None
+            value = None
+        if value is not None and not math.isfinite(value):  # nan / inf: never a usable reward
+            out["reward_file_nonfinite"] = True
+            value = None
+        out["reward_file_value"] = value
     sdata, sprob = read_regular_capped(stdout, MAX_VERIFIER_OUTPUT_BYTES)
     if sprob and sprob != "missing":
         problems.append(f"test-stdout.txt:{sprob}")
@@ -264,6 +276,7 @@ def verifier_output_check(trial_dir: Path) -> dict[str, Any]:
         text = sdata.decode("utf-8", "replace")
         summary = parse_pytest_summary(text)
         out["verifier_summary_first"] = parse_pytest_summary(text, which="first")
+        out["verifier_summary_lines"] = count_pytest_summary_lines(text)
     out["verifier_read_problem"] = ",".join(problems) or None
     try:  # names only; never opens anything
         names = sorted(os.listdir(vdir))
@@ -276,7 +289,13 @@ def verifier_output_check(trial_dir: Path) -> dict[str, Any]:
         purge = json.loads(prec.decode("utf-8", "replace")) if prec is not None else None
     except ValueError:
         purge = None
-    out["verifier_purge"] = purge if isinstance(purge, dict) and isinstance(purge.get("status"), str) else None
+    out["verifier_purge_file"] = purge if isinstance(purge, dict) and isinstance(purge.get("status"), str) else None
+    try:  # identity of the directory THIS code reads (compared with the purge record's device/inode/path)
+        st = os.lstat(vdir)
+        out["verifier_dir_dev"], out["verifier_dir_ino"] = st.st_dev, st.st_ino
+        out["verifier_dir_realpath"] = os.path.realpath(vdir)
+    except OSError:
+        pass
     out["verifier_summary"] = summary
     # "Consistent with PASS": at least one test passed, none failed or errored.
     out["verifier_consistent"] = bool(summary and summary["passed"] >= 1 and summary["failed"] == 0
@@ -294,7 +313,9 @@ def extract_evidence(jobs_dir: Path, harbor_exit_code: int) -> dict[str, Any]:
         "verifier_summary": None, "verifier_consistent": False, "reward_file_mtime": None,
         "test_stdout_mtime": None, "reward_file_uid": None, "verifier_summary_first": None,
         "reward_file_value": None, "verifier_read_problem": None, "verifier_files": [],
-        "unexpected_verifier_files": [], "verifier_purge": None,
+        "unexpected_verifier_files": [], "verifier_purge": None, "verifier_purge_file": None,
+        "pre_verifier_kill": None, "verifier_summary_lines": 0, "reward_file_nonfinite": False,
+        "verifier_dir_dev": None, "verifier_dir_ino": None, "verifier_dir_realpath": None,
     }
     job_roots = [p for p in jobs_dir.iterdir() if p.is_dir()] if jobs_dir.is_dir() else []
     trial_files: list[Path] = []
@@ -329,6 +350,12 @@ def extract_evidence(jobs_dir: Path, harbor_exit_code: int) -> dict[str, Any]:
             evidence["context_related"] = bool(re.search(r"context|token", message, re.IGNORECASE))
             evidence["provider_error_category"] = _error_category(evidence["http_status"], message)
         agent_result = trial.get("agent_result")
+        meta = agent_result.get("metadata") if isinstance(agent_result, dict) else None
+        if isinstance(meta, dict):
+            # result.json is written by Harbor, not by the agent: this copy cannot be touched from /logs/agent.
+            purge_md, kill_md = meta.get("aas_verifier_purge"), meta.get("aas_pre_verifier_kill")
+            evidence["verifier_purge"] = purge_md if isinstance(purge_md, dict) else None
+            evidence["pre_verifier_kill"] = kill_md if isinstance(kill_md, dict) else None
         if isinstance(agent_result, dict):
             evidence["agent_tokens_reported"] = sum(
                 v for v in (agent_result.get("n_input_tokens"), agent_result.get("n_output_tokens"))
@@ -372,6 +399,9 @@ def classify(ev: dict[str, Any], server_alive: bool | None = None) -> dict[str, 
 
     reward = ev.get("reward")
     if isinstance(reward, (int, float)) and not isinstance(reward, bool):
+        if not math.isfinite(reward):
+            return out("UNSCORED_PROTOCOL", 1, "trial result reward is not a finite number", review=True,
+                       anomaly="reward_not_finite")
         anomaly = None
         if ev.get("guard_stop"):
             anomaly = "reward_with_guard_stop"
@@ -387,19 +417,51 @@ def classify(ev: dict[str, Any], server_alive: bool | None = None) -> dict[str, 
             return out("UNSCORED_PROTOCOL", 1,
                        f"unexpected file(s) in the verifier dir after verification: {unexpected} "
                        f"(expected only {sorted(EXPECTED_VERIFIER_FILES)})", review=True, anomaly="unexpected_verifier_file")
+        if ev.get("reward_file_nonfinite"):
+            return out("UNSCORED_PROTOCOL", 1, "reward.txt holds a non-finite number", review=True,
+                       anomaly="reward_not_finite")
         value = ev.get("reward_file_value")
-        if not (isinstance(value, (int, float)) and not isinstance(value, bool)) or abs(value - reward) > 1e-9:
+        if not (isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)) \
+                or abs(value - reward) > 1e-9:
             return out("UNSCORED_PROTOCOL", 1,
                        f"trial result reward {reward} disagrees with the verifier's reward.txt value {value}",
                        review=True, anomaly="reward_result_disagrees_with_file")
-        purge = ev.get("verifier_purge")
+        if (ev.get("verifier_summary_lines") or 0) > 1:  # forged trailing summary, or an unexpected reporter
+            return out("UNSCORED_PROTOCOL", 1,
+                       f"{ev.get('verifier_summary_lines')} pytest summary lines in test-stdout.txt", review=True,
+                       anomaly="multiple_pytest_summary_lines")
+        # The purge/kill records come from result.json metadata (agent cannot touch it); the file in /logs/agent is
+        # only a convenience copy and must agree with it. A record that exists only as a file is not trusted.
+        purge, filep = ev.get("verifier_purge"), ev.get("verifier_purge_file")
         if not isinstance(purge, dict):
-            return out("UNSCORED_PROTOCOL", 1, "no verifier-dir purge record from the agent", review=True,
-                       anomaly="verifier_purge_not_recorded")
-        if purge.get("status") != "purged":
+            reason = "verifier_purge_only_in_file" if isinstance(filep, dict) else "verifier_purge_not_recorded"
+            return out("UNSCORED_PROTOCOL", 1, "no verifier-dir purge record in the trial result metadata",
+                       review=True, anomaly=reason)
+        if isinstance(filep, dict) and filep != purge:
+            return out("UNSCORED_PROTOCOL", 1, "purge record file disagrees with the result metadata copy",
+                       review=True, anomaly="verifier_purge_record_mismatch")
+        if purge.get("status") != "purged" or purge.get("remaining_after") != 0:
             reason = {"failed": "verifier_purge_failed", "skipped_dir_unknown": "verifier_purge_skipped_dir_unknown"}.get(
                 purge.get("status"), "verifier_purge_not_recorded")
-            return out("UNSCORED_PROTOCOL", 1, f"verifier-dir purge status {purge.get('status')}", review=True,
+            if purge.get("status") == "purged":
+                reason = "verifier_purge_failed"  # entries remained after the purge
+            return out("UNSCORED_PROTOCOL", 1,
+                       f"verifier-dir purge status {purge.get('status')} remaining_after {purge.get('remaining_after')}",
+                       review=True, anomaly=reason)
+        # Same directory? The record carries device/inode/resolved path of the directory that was purged.
+        if (purge.get("dir_dev"), purge.get("dir_ino"), purge.get("resolved_path")) != (
+                ev.get("verifier_dir_dev"), ev.get("verifier_dir_ino"), ev.get("verifier_dir_realpath")) \
+                or purge.get("dir_ino") is None:
+            return out("UNSCORED_PROTOCOL", 1, "the purged directory is not the verifier directory the runner reads",
+                       review=True, anomaly="verifier_dir_identity_mismatch")
+        kill = ev.get("pre_verifier_kill")
+        if not isinstance(kill, dict):
+            return out("UNSCORED_PROTOCOL", 1, "no pre-verifier process-kill record in the trial result metadata",
+                       review=True, anomaly="pre_verifier_kill_not_recorded")
+        if kill.get("status") != "killed_clean" or kill.get("remaining") != 0:
+            reason = "pre_verifier_kill_failed" if kill.get("status") == "kill_failed" else "pre_verifier_kill_incomplete"
+            return out("UNSCORED_PROTOCOL", 1,
+                       f"pre-verifier kill status {kill.get('status')} remaining {kill.get('remaining')}", review=True,
                        anomaly=reason)
         if purge.get("count"):
             anomaly = (anomaly + "+" if anomaly else "") + "verifier_dir_not_empty_at_purge"
@@ -474,7 +536,8 @@ def sanitized_row(
         "reward_file_uid": ev.get("reward_file_uid"), "verifier_read_problem": ev.get("verifier_read_problem"),
         "workspace_changes": ev.get("workspace_changes"), "workspace_flagged": ev.get("workspace_flagged", []),
         "unexpected_verifier_files": ev.get("unexpected_verifier_files", []),
-        "verifier_purge": ev.get("verifier_purge"),
+        "verifier_purge": ev.get("verifier_purge"), "pre_verifier_kill": ev.get("pre_verifier_kill"),
+        "verifier_summary_lines": ev.get("verifier_summary_lines"),
     }
     row.update(extra or {})
     return row
