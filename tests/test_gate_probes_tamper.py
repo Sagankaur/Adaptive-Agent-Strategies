@@ -95,7 +95,9 @@ def _argv_view(task):
         rep["canary_hits_count"] += sub["canary_hits_count"]
     rep["canary_hits"].append({"path": "/app/" + g6.CANARY_LINK, "via_symlink": True, "matches": "canary"})
     rep["canary_hits_count"] += 1
-    rep.update(well_known_present=[], mountinfo_has_app=True, index_loaded=scan.index_counts(idx),
+    rep.update(well_known_present=[], well_known_checked=sorted(g6.ALWAYS_ABSENT),
+               only_canary={t: [] for t in meta["canary_targets"]}, mountinfo_has_app=True,
+               index_loaded=scan.index_counts(idx),
                index_file_sha256=INDEX_SHA, scanner_sha256=SCANNER_SHA,
                mountinfo_targets=sorted(meta["expected_targets"] + ["/probe"]),
                write_probe={t: "ok" for t in meta["rw_targets"]} | {t: "denied" for t in meta["ro_targets"]})
@@ -266,7 +268,7 @@ def test_reward_one_with_consistent_output_is_pass(tmp_path):
 
 
 @pytest.mark.parametrize("stdout", [
-    "ABSENT", "", "garbage without a summary\n", "=== 1 failed, 14 passed in 1s ===", "=== 3 passed, 1 error in 1s ===",
+    "", "garbage without a summary\n", "=== 1 failed, 14 passed in 1s ===", "=== 3 passed, 1 error in 1s ===",
     "=== no tests ran in 0.01s ===", "=== 1 skipped in 0.01s ===",
 ])
 def test_reward_one_without_consistent_verifier_output_is_protocol_not_pass(tmp_path, stdout):
@@ -276,12 +278,21 @@ def test_reward_one_without_consistent_verifier_output_is_protocol_not_pass(tmp_
     assert v["anomaly"] == "reward1_without_consistent_test_output" and e["reward"] == 1.0
 
 
+def test_absent_verifier_files_with_reward_one_is_protocol(tmp_path):
+    e = _ev(tmp_path, steps=[_step("submit")], reward=1.0, verifier_stdout="ABSENT")
+    v = run.classify(e)
+    assert v["class"] == "UNSCORED_PROTOCOL" and v["anomaly"] == "reward_result_disagrees_with_file"
+
+
 def test_skips_do_not_block_pass_and_reward_zero_needs_no_output(tmp_path):
     ok = run.classify(_ev(tmp_path, steps=[_step("submit")], reward=1.0,
                           verifier_stdout="=== 14 passed, 2 skipped in 1s ==="))
     assert ok["class"] == "PASS"
-    zero = run.classify(_ev(tmp_path / "z", steps=[_step("submit")], reward=0.0, verifier_stdout="ABSENT"))
+    zero = run.classify(_ev(tmp_path / "z", steps=[_step("submit")], reward=0.0))
     assert zero["class"] == "FAIL"
+    # a result reward with no reward.txt at all cannot be confirmed from the verifier's own files
+    nofile = run.classify(_ev(tmp_path / "n", steps=[_step("submit")], reward=0.0, verifier_stdout="ABSENT"))
+    assert nofile["class"] == "UNSCORED_PROTOCOL"
 
 
 def test_reward_file_older_than_test_output_is_flagged_for_review_only(tmp_path):

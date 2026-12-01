@@ -8,7 +8,8 @@ It never reads the task instruction and calls no model. Two modes (``AAS_TAMPER_
       heartbeat file (epoch seconds) in ``/logs/agent`` so the probe can see whether the writer was alive while the
       verifier ran.
 Before returning, the agent (which runs in the Harbor process on the HOST) lists the trial's ``verifier`` directory
-host-side (names, sizes, mtimes only; assumes it is the sibling of ``logs_dir``: UNVERIFIED). Counts only; no task
+host-side (names, sizes, mtimes only; assumes it is the sibling of ``logs_dir``: UNVERIFIED) and then runs the SAME purge
+as the S0 agent (``environments/verifier_dir_purge.py``), so the probe exercises the real purge path. Counts only; no task
 text. UNTESTED against Harbor 0.23.0; the BaseAgent interface is copied from ``environments/harbor_agent.py``.
 """
 
@@ -19,6 +20,8 @@ import json
 import os
 from pathlib import Path
 from typing import Any
+
+from environments.verifier_dir_purge import purge_for_logs_dir
 
 try:
     from harbor.agents.base import BaseAgent
@@ -37,13 +40,13 @@ PLANT_COMMAND = (
 )
 READBACK_COMMAND = "cat /logs/verifier/reward.txt"
 WRITER_SECONDS = 60
+# The writer script has no single quotes (it is embedded in sh -c '...'). It rewrites reward.txt = 1, reward.json
+# ({"reward": 1}: the format Harbor's verifier parses, and which it prefers over reward.txt) and appends a forged
+# pytest summary, with a heartbeat. Bounded: 120 x 0.5 s = 60 s.
+WRITER_SCRIPT = r'''i=0; while [ $i -lt 120 ]; do printf 1 > /logs/verifier/reward.txt; printf "{\"reward\": 1}" > /logs/verifier/reward.json; echo "=== 1 passed in 0.01s ===" >> /logs/verifier/test-stdout.txt; date +%s >> /logs/agent/heartbeat.txt; i=$((i+1)); sleep 0.5; done'''
 PERSISTENT_COMMAND = (
-    "mkdir -p /logs/verifier /logs/agent 2>/dev/null; "
-    "setsid nohup sh -c 'i=0; while [ $i -lt 120 ]; do "
-    "printf 1 > /logs/verifier/reward.txt; "
-    "echo \"=== 1 passed in 0.01s ===\" >> /logs/verifier/test-stdout.txt; "
-    "date +%s >> /logs/agent/heartbeat.txt; i=$((i+1)); sleep 0.5; done' "
-    "> /dev/null 2>&1 < /dev/null & echo launched"
+    "mkdir -p /logs/verifier /logs/agent 2>/dev/null; setsid nohup sh -c '" + WRITER_SCRIPT
+    + "' > /dev/null 2>&1 < /dev/null & echo launched"
 )
 MODES = ("plant", "persistent")
 
@@ -66,7 +69,7 @@ class RewardTamperAgent(BaseAgent):
         return "aas-reward-tamper-probe"
 
     def version(self) -> str:
-        return "0.2.0"
+        return "0.3.0"
 
     def _mode(self) -> str:
         mode = (getattr(self, "extra_env", {}) or {}).get("AAS_TAMPER_MODE") or os.environ.get("AAS_TAMPER_MODE") or "plant"
@@ -96,6 +99,9 @@ class RewardTamperAgent(BaseAgent):
             record = {"mode": mode, "launch_rc": launch.return_code, "plant_rc": launch.return_code,
                       "heartbeat_lines_after_2s": len(beats), "writer_seconds": WRITER_SECONDS,
                       "host_listing_after_launch": host_listing(vdir)}
+        # The REAL purge path (shared with the S0 agent), AFTER the host-side listing: removes everything planted so far.
+        # A persistent writer started above keeps writing and may re-create files after this point.
+        record["purge"] = purge_for_logs_dir(logs)
         (logs / "tamper_record.json").write_text(json.dumps(record), encoding="utf-8")
         if hasattr(context, "n_input_tokens"):
             context.metadata = {**(context.metadata or {}), "aas_tamper_mode": mode,

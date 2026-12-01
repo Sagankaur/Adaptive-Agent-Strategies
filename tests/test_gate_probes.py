@@ -251,7 +251,8 @@ def _view(task, *, leak=False):
     idx = scan.build_index([tests], can)
     meta = scan.index_counts(idx)
     rep = scan.scan(idx, [ws], name_roots=[ws], strict_roots=[ws], display_base=ws, display_prefix="/app")
-    rep.update(well_known_present=[], mountinfo_has_app=True, index_loaded=scan.index_counts(idx),
+    rep.update(well_known_present=[], well_known_checked=sorted(g6.WELL_KNOWN_ABSENT), only_canary={},
+               mountinfo_has_app=True, index_loaded=scan.index_counts(idx),
                index_file_sha256=INDEX_SHA, scanner_sha256=SCANNER_SHA,
                mountinfo_targets=sorted(CONFIGURED_MM["expected_targets"] + ["/probe"]),
                write_probe={"/app": "ok", "/runtime-deps": "denied", "/wheels": "denied"})

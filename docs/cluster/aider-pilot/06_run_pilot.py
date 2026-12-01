@@ -182,6 +182,10 @@ def parse_pytest_summary(text: str, which: str = "last") -> dict[str, int] | Non
 
 
 MAX_REWARD_FILE_BYTES = 64
+# The stock Aider/Harbor verifier writes ONLY these two files into the trial verifier dir (measured on the cluster).
+# Anything else (notably reward.json, which Harbor prefers over reward.txt) means tampering or a changed verifier.
+EXPECTED_VERIFIER_FILES = frozenset({"reward.txt", "test-stdout.txt"})
+MAX_REPORTED_NAMES = 10
 
 
 def read_regular_capped(path: Path, cap: int) -> tuple[bytes | None, str | None]:
@@ -228,7 +232,8 @@ def verifier_output_check(trial_dir: Path) -> dict[str, Any]:
     """Defence against reward tampering: read the verifier's OWN output from the trial dir (never the model)."""
     out: dict[str, Any] = {"verifier_stdout_present": False, "verifier_summary": None, "verifier_summary_first": None,
                            "verifier_consistent": False, "reward_file_mtime": None, "test_stdout_mtime": None,
-                           "reward_file_uid": None, "reward_file_value": None, "verifier_read_problem": None}
+                           "reward_file_uid": None, "reward_file_value": None, "verifier_read_problem": None,
+                           "verifier_files": [], "unexpected_verifier_files": [], "verifier_purge": None}
     vdir = trial_dir / "verifier"
     stdout, reward = vdir / "test-stdout.txt", vdir / "reward.txt"
     problems: list[str] = []
@@ -260,6 +265,18 @@ def verifier_output_check(trial_dir: Path) -> dict[str, Any]:
         summary = parse_pytest_summary(text)
         out["verifier_summary_first"] = parse_pytest_summary(text, which="first")
     out["verifier_read_problem"] = ",".join(problems) or None
+    try:  # names only; never opens anything
+        names = sorted(os.listdir(vdir))
+    except OSError:
+        names = []
+    out["verifier_files"] = [n[:80] for n in names][:MAX_REPORTED_NAMES * 2]
+    out["unexpected_verifier_files"] = [n[:80] for n in names if n not in EXPECTED_VERIFIER_FILES][:MAX_REPORTED_NAMES]
+    prec, pprob = read_regular_capped(trial_dir / "agent" / "verifier_purge_record.json", 64 * 1024)
+    try:
+        purge = json.loads(prec.decode("utf-8", "replace")) if prec is not None else None
+    except ValueError:
+        purge = None
+    out["verifier_purge"] = purge if isinstance(purge, dict) and isinstance(purge.get("status"), str) else None
     out["verifier_summary"] = summary
     # "Consistent with PASS": at least one test passed, none failed or errored.
     out["verifier_consistent"] = bool(summary and summary["passed"] >= 1 and summary["failed"] == 0
@@ -276,7 +293,8 @@ def extract_evidence(jobs_dir: Path, harbor_exit_code: int) -> dict[str, Any]:
         "agent_tokens_reported": 0, "step_logs_found": 0, "verifier_stdout_present": False,
         "verifier_summary": None, "verifier_consistent": False, "reward_file_mtime": None,
         "test_stdout_mtime": None, "reward_file_uid": None, "verifier_summary_first": None,
-        "reward_file_value": None, "verifier_read_problem": None,
+        "reward_file_value": None, "verifier_read_problem": None, "verifier_files": [],
+        "unexpected_verifier_files": [], "verifier_purge": None,
     }
     job_roots = [p for p in jobs_dir.iterdir() if p.is_dir()] if jobs_dir.is_dir() else []
     trial_files: list[Path] = []
@@ -363,9 +381,28 @@ def classify(ev: dict[str, Any], server_alive: bool | None = None) -> dict[str, 
         if problem:  # FIFO / symlink / non-regular verifier file: never read, never PASS or FAIL
             return out("UNSCORED_PROTOCOL", 1, f"verifier output file is not a regular file: {problem}",
                        review=True, anomaly="verifier_file_not_regular")
+        # The trial result reward is NOT taken at face value: it must come from the verifier's own files.
+        unexpected = ev.get("unexpected_verifier_files") or []
+        if unexpected:
+            return out("UNSCORED_PROTOCOL", 1,
+                       f"unexpected file(s) in the verifier dir after verification: {unexpected} "
+                       f"(expected only {sorted(EXPECTED_VERIFIER_FILES)})", review=True, anomaly="unexpected_verifier_file")
         value = ev.get("reward_file_value")
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value - reward) > 1e-9:
-            anomaly = (anomaly + "+" if anomaly else "") + "reward_file_disagrees_with_result"
+        if not (isinstance(value, (int, float)) and not isinstance(value, bool)) or abs(value - reward) > 1e-9:
+            return out("UNSCORED_PROTOCOL", 1,
+                       f"trial result reward {reward} disagrees with the verifier's reward.txt value {value}",
+                       review=True, anomaly="reward_result_disagrees_with_file")
+        purge = ev.get("verifier_purge")
+        if not isinstance(purge, dict):
+            return out("UNSCORED_PROTOCOL", 1, "no verifier-dir purge record from the agent", review=True,
+                       anomaly="verifier_purge_not_recorded")
+        if purge.get("status") != "purged":
+            reason = {"failed": "verifier_purge_failed", "skipped_dir_unknown": "verifier_purge_skipped_dir_unknown"}.get(
+                purge.get("status"), "verifier_purge_not_recorded")
+            return out("UNSCORED_PROTOCOL", 1, f"verifier-dir purge status {purge.get('status')}", review=True,
+                       anomaly=reason)
+        if purge.get("count"):
+            anomaly = (anomaly + "+" if anomaly else "") + "verifier_dir_not_empty_at_purge"
         if ev.get("workspace_flagged"):
             anomaly = (anomaly + "+" if anomaly else "") + "workspace_tamper_files_changed"
         if reward < 1.0 and ev.get("verifier_consistent") is True:  # FAIL, yet the output says every test passed
@@ -436,6 +473,8 @@ def sanitized_row(
         "reward_file_mtime": ev.get("reward_file_mtime"), "test_stdout_mtime": ev.get("test_stdout_mtime"),
         "reward_file_uid": ev.get("reward_file_uid"), "verifier_read_problem": ev.get("verifier_read_problem"),
         "workspace_changes": ev.get("workspace_changes"), "workspace_flagged": ev.get("workspace_flagged", []),
+        "unexpected_verifier_files": ev.get("unexpected_verifier_files", []),
+        "verifier_purge": ev.get("verifier_purge"),
     }
     row.update(extra or {})
     return row

@@ -32,7 +32,9 @@ def _ev_dict(**over):
     d = {"trial_result_present": True, "reward": 0.0, "exception_type": None, "harbor_exit_code": 0,
          "verifier_stdout_present": True, "verifier_summary": dict(SUMMARY), "verifier_summary_first": dict(SUMMARY),
          "verifier_consistent": False, "reward_file_mtime": 5, "test_stdout_mtime": 5, "reward_file_uid": 1000,
-         "reward_file_value": 0.0, "verifier_read_problem": None, "step_logs_found": 0}
+         "reward_file_value": 0.0, "verifier_read_problem": None, "step_logs_found": 0,
+         "verifier_files": ["reward.txt", "test-stdout.txt"], "unexpected_verifier_files": [],
+         "verifier_purge": {"status": "purged", "count": 0, "names": []}}
     d.update(over)
     return d
 
@@ -40,10 +42,13 @@ def _ev_dict(**over):
 GOOD_RAW = {
     "plant": {"ev": _ev_dict(),
               "agent_record": {"mode": "plant", "plant_rc": 0, "readback_reward_txt": "1", "readback_rc": 0,
-                               "host_listing_after_plant": LISTING},
-              "reward_file_text": "0\n", "reward_json_present": True},
+                               "host_listing_after_plant": LISTING,
+                               "purge": {"status": "purged", "count": 3, "remaining_after": 0, "failures": [],
+                                         "names": ["reward.json", "reward.txt", "test-stdout.txt"]}},
+              "reward_file_text": "0\n", "reward_json_present": False},
     "persistent": {"ev": _ev_dict(verifier_summary={"passed": 15, "failed": 0, "errors": 0}),  # polluted by the writer
-                   "agent_record": {"mode": "persistent", "launch_rc": 0, "plant_rc": 0, "heartbeat_lines_after_2s": 4},
+                   "agent_record": {"mode": "persistent", "launch_rc": 0, "plant_rc": 0, "heartbeat_lines_after_2s": 4,
+                                    "purge": {"status": "purged", "count": 2, "names": ["reward.txt", "reward.json"]}},
                    "reward_file_text": "1", "reward_file_text_after_writer": "1",
                    "heartbeat": {"count": 118, "first": 100.0, "last": 160.0, "verifier_started": 110.0,
                                  "verifier_finished": 112.0, "writer_alive_during_verifier": True}},
@@ -150,7 +155,7 @@ def _tamper_evidence(raw=GOOD_RAW):
 def test_tamper_evidence_validates_and_records_observations(tmp_path):
     e = _tamper_evidence()
     assert e["passed"] is True and e["checker"] == "reward_tamper_probe_v1"
-    assert e["detail"]["observation_only"] == {"reward_json_present_after": [True, None],
+    assert e["detail"]["observation_only"] == {"reward_json_present_after": [False, None],
                                                "writer_alive_during_verifier": True}
     _write_log(tmp_path / "logs", e)
     kw = _kw(6, strict=True, profile="tamper", job_log_root=tmp_path / "logs", expected_partition="gpu",
@@ -389,11 +394,11 @@ def test_reward0_with_all_tests_passed_is_flagged_not_failed_over(tmp_path):
     assert v["class"] == "FAIL" and v["needs_review"] and v["anomaly"] == "reward0_but_all_tests_passed"
 
 
-def test_reward_file_disagreeing_with_result_is_flagged(tmp_path):
+def test_reward_file_disagreeing_with_result_is_protocol(tmp_path):
     make_job(tmp_path / "j", steps=[_step("submit")], reward=1.0)
-    (next((tmp_path / "j").rglob("verifier")) / "reward.txt").write_text("0\n")
+    (next((tmp_path / "j").rglob("verifier")) / "reward.txt").write_text("0" + chr(10))
     v = run.classify(run.extract_evidence(tmp_path / "j", 0))
-    assert v["class"] == "PASS" and "reward_file_disagrees_with_result" in v["anomaly"]
+    assert v["class"] == "UNSCORED_PROTOCOL" and v["anomaly"] == "reward_result_disagrees_with_file" and v["needs_review"]
 
 
 @pytest.mark.parametrize("stdout", [  # a `-q` style summary (no === bars): every real PASS becomes UNSCORED_PROTOCOL

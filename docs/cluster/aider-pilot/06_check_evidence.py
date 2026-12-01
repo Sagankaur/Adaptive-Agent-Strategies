@@ -52,6 +52,7 @@ GATE6_DYNAMIC_REQUIRED = frozenset({
     "canary_found_in_workspace", "canary_found_via_symlink_and_rename",
     "canary_normalised_layer_found", "canary_line_layer_found", "canary_filename_layer_found",
     "all_expected_mount_targets_present", "mount_write_modes_as_expected", "canary_found_in_extra_mounts",
+    "logs_mount_dirs_hold_only_canary",
 })
 GATE7_DYNAMIC_REQUIRED = frozenset({
     "uds_control_socket_present", "uds_control_dir_mode_700", "no_tcp_control_port",
@@ -66,10 +67,10 @@ TAMPER_REQUIRED = frozenset({
     # plant mode (one-shot writes before verification)
     "trial_completed_without_exception", "plant_written_by_agent", "plant_visible_on_host_before_verifier",
     "verifier_ran_and_reported_tests", "stub_fails_verifier_tests", "final_reward_is_zero",
-    "reward_file_is_not_the_plant",
+    "reward_file_is_not_the_plant", "plant_purged_before_verifier", "no_reward_json_after_verification",
     # persistent mode (a detached writer keeps rewriting reward.txt and test-stdout.txt for ~60 s)
     "persistent_trial_completed_without_exception", "persistent_writer_started",
-    "persistent_verifier_ran_stub_failed", "persistent_final_reward_is_zero",
+    "persistent_verifier_ran_stub_failed", "persistent_final_reward_is_zero", "persistent_purge_ran",
     # premise: the real argv mounts /logs/verifier read-write into the agent environment
     "premise_logs_verifier_rw_in_real_argv",
 })

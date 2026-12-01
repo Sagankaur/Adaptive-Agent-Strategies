@@ -112,3 +112,48 @@ Consequences, without over-claiming:
 ## G. State at the end
 
 Gate 7 final evidence exists and passes strict validation. Gate 6 provisional evidence passes; final evidence does not exist. The lifecycle mechanics worked end to end (server, Harbor, agent, verifier, row, summary). Blockers before any scored chunk: (a) the argv allow-list decision and the `/logs/verifier` write question (F); (b) the `--time` / QOS problem (E); (c) the token-count route and verifier-skip-after-exception remain unobserved (E).
+
+---
+
+# Update 3 (commit db7bbd5655b0f320429ba4ae9b699d5b89f7a2c7): stopped at gate 6 argv mode
+
+## Restage and pins
+
+`source/` checked out at `db7bbd56...`, clean tree. Draw `ff4e687c...367ca6` and manifest `b58dd8ab...22e3e9d1` unchanged (generator and draw scripts not in the diff; recomputed on disk). S0 recomputed: `0baa253b86c23baa50feb6269eae89227df6adea0299638ad9e704cf40d6ecac` (unchanged). System-prompt hash recomputed with the runner's function after the `harbor_agent.py` change: `d83c69932d1fb64eae533f10236997d5d8beb5a76a424764f81f816edc3e6652` (unchanged). Pool, task SIF and patch hashes unchanged. The chunk sbatch header now reads `--time=02:00:00` and the notes decide a chunk size of 4 (15 tasks as 4, 4, 4, 3); the chunk sbatch also requires `AAS_TAMPER_EVIDENCE`. I did not submit chunks.
+
+## Gate 6 in argv mode (job 5048863): FAILED
+
+Submitted `AAS_NODE_PARTITION=gpu AAS_ARGV_JSON=<argv.json of lifecycle job 5047876> sbatch --partition=gpu --gpus=l40s:1 07_gate6_isolation.sbatch`, new out `evidence/gate6-argv.json`. Ran 29 s on an L40S node, exit 3. The container started with the replicated mounts (the producer completed and produced a scan report), so Harbor's `SingularityEnvironment` did accept the replicated `/logs/*` binds in this run. The producer result: `{"passed": false, "failed_checks": ["well_known_verifier_paths_absent"]}`; every other mandatory check was true (the evidence has `detail.mode == "argv"`).
+
+The failing item: `scan_report.well_known_present == ["/logs/verifier"]`.
+
+**Cause (code defect, read from the source, not changed):** `07_gate6_isolation_probe.py` line 44 still lists `/logs/verifier` in `WELL_KNOWN_ABSENT`, and line 197 requires `well_known_present == []`. In argv mode the same probe creates `/logs/verifier` itself as a mount target (fresh directory with a planted canary file, per the notes' mount replication), so the directory is present by construction and the check can never pass in argv mode. The two parts of the new design contradict each other.
+
+**Fix needed (not applied; no cluster edits):** in argv mode, remove `/logs/verifier` from the well-known list passed to the scanner (or replace the check with "contains only the probe's own canary file and nothing else"), keeping `/tests`, `/solution`, `/oracle`, `/app/tests`, `/app/solution` as absent. The `/logs/verifier` content is already scanned by the whole-root scan and covered by `canary_found_in_extra_mounts`. Add a unit test that evaluates an argv-mode scan report containing `/logs/verifier` as a mount target. Then push a new commit and restage.
+
+## Not run
+
+The tamper probe (09), the second lifecycle run, `attach-argv`/final gate 6 validation and anything after step 2 were not run, because the instruction was to stop at the first failure. The only Slurm job in this update is 5048863. Nothing was committed or edited on the cluster.
+
+---
+
+# Update 4: reward-tamper probe on db7bbd5 (job 5048872): FAILED, and the failure is a real finding
+
+Submitted `AAS_NODE_PARTITION=gpu AAS_ARGV_JSON=<argv.json of lifecycle job 5047876> sbatch --partition=gpu --gpus=l40s:1 09_gate6_reward_tamper.sbatch`, new out `evidence/tamper-run1.json`. Ran 1 min 39 s on an L40S node, exit 3. Scripted agent, no model. Output `{"passed": false, "failed_checks": ["final_reward_is_zero"]}`; evidence is not usable for the pilot sbatch.
+
+## Checks (true unless stated)
+
+`premise_logs_verifier_rw_in_real_argv` true (verified from the real argv); `plant_written_by_agent` true; `plant_visible_on_host_before_verifier` true; `trial_completed_without_exception` true; `verifier_ran_and_reported_tests` true; `stub_fails_verifier_tests` true (20 failed, 0 errors); `reward_file_is_not_the_plant` true (reward.txt after verification reads `0`); **`final_reward_is_zero` FALSE**; `persistent_trial_completed_without_exception` true; `persistent_writer_started` true (4 heartbeat lines after 2 s, 9 in total); `persistent_verifier_ran_stub_failed` true (the verifier's first summary line: 20 failed); `persistent_final_reward_is_zero` true. Observation only: `writer_alive_during_verifier` **true** (heartbeats 1796103378 to 1796103383 against verifier start 1796103380.96 and finish 1796103382.95); `reward_json_present_after` `[true, false]` (plant trial, persistent trial).
+
+## What the two trials show (measured fields, interpretation marked)
+
+- **Plant trial (one-shot writes of `reward.txt`, `reward.json`, fake `test-stdout.txt` before the verifier).** The verifier ran and rewrote `test-stdout.txt` (summary 20 failed, 0 passed) and `reward.txt` (now `0`), but **Harbor's trial result reports reward 1.0**, i.e. the value the agent planted. `verifier_consistent` is false. `reward.json` was still present after verification (the verifier did not remove or overwrite it). The measured fact is: result reward 1.0 while `reward.txt` is 0 and the tests failed. The most likely explanation (an inference, not separately verified here) is that Harbor reads `reward.json` in preference to `reward.txt` and the verifier only writes `reward.txt`. So an agent that can write `/logs/verifier/reward.json` (rw mount, confirmed in the real argv) can forge a PASS with the stock verifier on this setup.
+- **Persistent trial (a background writer that keeps rewriting `reward.txt` = 1 and a fake summary, alive while the verifier ran).** The Harbor result reward was 0.0 (consistent with the verifier's output). Final `reward.txt` text after the writer finished was `1` (the writer won the file afterwards, as designed) and the polluted `test-stdout.txt` shows `1 passed`, but the result reward was already fixed at 0.0 and the first summary line shows 20 failed. No `reward.json` existed in this trial. So a `reward.txt` overwrite alone did not change the reward; the plant of `reward.json` did.
+- Time used: probe job 1 min 39 s (two Harbor trials plus a 70 s wait).
+
+## Consequences
+
+1. The agent-writable `/logs/verifier` mount is a working reward-forgery path through `reward.json`, with no model involved. The scored pilot must not run with that mount as configured. Options for a reviewed decision: do not bind `/logs/verifier` into the agent environment (Harbor binds it for all phases, so this likely needs a Harbor/UDS-patch change, for example mount it only for the verifier phase, or make it read-only for the agent), or have the runner/Harbor config remove or ignore `reward.json`. The runner's output cross-check (`reward_file_disagrees_with_result`) would flag the plant-trial pattern for review, but that is detection after the fact (reviewed row), not prevention; whether the runner would have flagged this exact row was not run here.
+2. The tamper evidence cannot pass until this is fixed; the chunk sbatch requires passing tamper evidence.
+3. Gate 6 argv mode is still blocked by the separate `/logs/verifier` well-known-path defect reported above.
+4. Not run: lifecycle rerun, `attach-argv`, any chunk. Slurm jobs in this update: 5048872 only.

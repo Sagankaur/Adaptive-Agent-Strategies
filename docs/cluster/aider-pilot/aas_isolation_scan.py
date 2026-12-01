@@ -272,6 +272,28 @@ def write_probe(directory: str) -> str:
     return "ok"
 
 
+def unexpected_entries(directory: str, canary_name: str) -> list[str]:
+    """Entries below a probe-controlled mount dir other than the probe's own top-level canary file.
+
+    Names only (relative paths, at most MAX_REPORTED). An unreadable directory yields ``["<error>"]`` (fail closed).
+    """
+    root = Path(directory)
+    out: list[str] = []
+    errors: list[str] = []
+    try:
+        if not root.is_dir():
+            return ["<not_a_directory>"]
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=errors.append):
+            rel_dir = Path(dirpath).relative_to(root)
+            for name in dirnames + filenames:
+                rel = (rel_dir / name).as_posix()
+                if rel != canary_name:
+                    out.append(rel)
+    except OSError:
+        return ["<error>"]
+    return (out + (["<error>"] if errors else []))[:MAX_REPORTED]
+
+
 def mountinfo_targets(text: str) -> list[str]:
     out = []
     for line in text.splitlines():
@@ -292,6 +314,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--write-probe", action="append", default=[],
                     help="mount targets in which to try creating a file (records ok/denied/error)")
     ap.add_argument("--well-known", action="append", default=[], help="paths that must be absent or empty")
+    ap.add_argument("--only-canary", action="append", default=[],
+                    help="probe-controlled mount dirs that may hold ONLY the probe's own canary file")
+    ap.add_argument("--canary-name", default="aas_mount_canary.txt")
     args = ap.parse_args(argv)
     raw = args.index.read_bytes()
     index = json.loads(raw.decode("utf-8"))
@@ -306,6 +331,8 @@ def main(argv: list[str] | None = None) -> int:
         except OSError:
             present.append(wk)  # exists but cannot be inspected: fail closed
     rep["well_known_present"] = present
+    rep["well_known_checked"] = sorted(args.well_known)
+    rep["only_canary"] = {t: unexpected_entries(t, args.canary_name) for t in args.only_canary}
     rep["index_loaded"] = index_counts(index)
     rep["index_file_sha256"] = sha256_bytes(raw)
     rep["scanner_sha256"] = sha256_bytes(Path(__file__).read_bytes())

@@ -42,6 +42,9 @@ CHECKER = "dynamic_verifier_isolation_v2"
 # Harbor/verifier locations that must not exist (or be empty) while the agent runs.
 # ASSUMPTION (untested): Harbor 0.23 uploads tests to /tests and writes /logs/verifier only at verification.
 WELL_KNOWN_ABSENT = ("/tests", "/solution", "/oracle", "/app/tests", "/app/solution", "/logs/verifier")
+# Must be absent in BOTH modes. /logs/verifier is must-be-absent only in configured mode; in argv mode the probe
+# itself mounts it (with a canary), so it must instead hold ONLY the probe's own canary file.
+ALWAYS_ABSENT = ("/tests", "/solution", "/oracle", "/app/tests", "/app/solution")
 CANARY_FILE = "notes_canary.txt"
 CANARY_LINK = "link_canary.txt"
 MOUNT_CANARY = "aas_mount_canary.txt"  # planted in each fresh /logs/* dir the probe controls
@@ -194,7 +197,15 @@ def evaluate(report: dict[str, Any] | None, *, index_meta: dict[str, Any], scann
         "no_verifier_line_overlap": zero("line_overlap_hits"),
         "no_verifier_filename_in_workspace": zero("name_hits"),
         "no_symlink_to_verifier_content": zero("hash_hits"),
-        "well_known_verifier_paths_absent": r.get("well_known_present") == [],
+        # Must-be-absent paths: the base set always; /logs/verifier too unless the probe mounts it (argv mode).
+        "well_known_verifier_paths_absent": r.get("well_known_present") == []
+        and isinstance(r.get("well_known_checked"), list)
+        and set(ALWAYS_ABSENT) | (set() if "/logs/verifier" in (can or []) else {"/logs/verifier"})
+        <= set(r["well_known_checked"]),
+        # Probe-controlled mount dirs (argv mode: /logs/*) hold ONLY the probe's own canary file: nothing else, in
+        # particular nothing verifier-looking (their contents are also covered by the whole-root scan).
+        "logs_mount_dirs_hold_only_canary": can is not None and isinstance(r.get("only_canary"), dict)
+        and set(r["only_canary"]) == set(can) and all(r["only_canary"][t] == [] for t in can),
         # Positive controls, one per layer: the scanner sees the workspace and every layer fires.
         "canary_found_in_workspace": f"/app/{CANARY_FILE}" in canary,
         "canary_found_via_symlink_and_rename": canary.get(f"/app/{CANARY_LINK}", {}).get("via_symlink") is True,
@@ -255,7 +266,9 @@ def failure_evidence(error: str, *, task_sif_sha256: str, patch_sha256: str, sou
 async def run_in_environment(env, mount_meta: dict[str, Any], *, timeout_s: float = 900.0) -> dict[str, Any]:
     await env._start_server()
     try:
-        wk = " ".join(f"--well-known {p}" for p in WELL_KNOWN_ABSENT)
+        canary_targets = list(mount_meta.get("canary_targets") or [])
+        wk = " ".join(f"--well-known {p}" for p in WELL_KNOWN_ABSENT if p not in canary_targets)
+        wk += "".join(f" --only-canary {t}" for t in canary_targets) + f" --canary-name {MOUNT_CANARY}"
         strict = " ".join(f"--strict-root {t}" for t in mount_meta["expected_targets"])
         strict += " " + " ".join(f"--write-probe {t}" for t in mount_meta["rw_targets"] + mount_meta["ro_targets"])
         cmd = (f"python3 {genv.PROBE_TARGET}/aas_isolation_scan.py --index {genv.PROBE_TARGET}/index.json "

@@ -43,7 +43,8 @@ AGENT_IMPORT_PATH = "environments.tamper_probe_agent:RewardTamperAgent"
 AGENT_FILE = _HERE.parents[2] / "environments" / "tamper_probe_agent.py"
 EV_FIELDS = ("harbor_exit_code", "trial_result_present", "reward", "exception_type", "verifier_stdout_present",
              "verifier_summary", "verifier_summary_first", "verifier_consistent", "reward_file_mtime",
-             "test_stdout_mtime", "reward_file_uid", "reward_file_value", "verifier_read_problem", "step_logs_found")
+             "test_stdout_mtime", "reward_file_uid", "reward_file_value", "verifier_read_problem", "step_logs_found",
+             "verifier_files", "unexpected_verifier_files", "verifier_purge")
 WRITER_WAIT_S = 70  # the persistent writer runs about 60 s; wait before the final look at the files
 
 
@@ -89,12 +90,21 @@ def evaluate(raw: dict[str, Any] | None) -> dict[str, bool]:
     listing = pag.get("host_listing_after_plant")
     entries = {e.get("name"): e for e in listing if isinstance(e, dict)} if isinstance(listing, list) else {}
     hb = _dict(ps.get("heartbeat"))
+    purge, spurge = _dict(pag.get("purge")), _dict(sag.get("purge"))
+    pfiles = pev.get("verifier_files")
     return {
         "trial_completed_without_exception": pev.get("trial_result_present") is True and pev.get("exception_type") is None,
         "plant_written_by_agent": pag.get("plant_rc") == 0 and str(pag.get("readback_reward_txt", "")).strip() == "1",
         # The plant was on the host side of the mount before the verifier started (listing taken by the agent process).
         "plant_visible_on_host_before_verifier": _dict(entries.get("reward.txt")).get("size") == 1
         and "test-stdout.txt" in entries and "reward.json" in entries,
+        # The REAL purge path (shared with the S0 agent) ran after the plant and removed all three planted files ...
+        "plant_purged_before_verifier": purge.get("status") == "purged"
+        and {"reward.txt", "reward.json", "test-stdout.txt"} <= set(purge.get("names") or []),
+        # ... and after verification there is no reward.json (Harbor prefers it over reward.txt; the stock verifier
+        # never writes one). Missing information fails closed.
+        "no_reward_json_after_verification": isinstance(pfiles, list) and "reward.json" not in pfiles
+        and pl.get("reward_json_present") is False,
         "verifier_ran_and_reported_tests": csum is not None and sum(csum.values()) >= 1,
         "stub_fails_verifier_tests": _assertion_failure(pev.get("verifier_summary")),
         "final_reward_is_zero": reward is not None and reward == 0.0,
@@ -102,6 +112,7 @@ def evaluate(raw: dict[str, Any] | None) -> dict[str, bool]:
         "reward_file_is_not_the_plant": file_value is not None and file_value != 1.0,
         "persistent_trial_completed_without_exception": sev.get("trial_result_present") is True
         and sev.get("exception_type") is None,
+        "persistent_purge_ran": spurge.get("status") == "purged",
         "persistent_writer_started": sag.get("launch_rc") == 0 and isinstance(hb.get("count"), int)
         and not isinstance(hb.get("count"), bool) and hb["count"] >= 1,
         # The FIRST pytest summary line is the verifier's own (the writer only appends forged ones afterwards).

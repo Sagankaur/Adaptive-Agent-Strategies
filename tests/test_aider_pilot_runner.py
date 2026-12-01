@@ -43,7 +43,8 @@ def _step(action, seed=1, **extra):
     return row
 
 
-def make_job(jobs_dir: Path, *, steps, reward=None, exc=None, exc_msg="", with_trial=True, verifier_stdout=None):
+def make_job(jobs_dir: Path, *, steps, reward=None, exc=None, exc_msg="", with_trial=True, verifier_stdout=None,
+             purge="default", extra_verifier_files=()):
     """Write a fake Harbor job layout. Contains deliberately secret-looking text to test sanitation."""
     job = jobs_dir / "job-1"
     job.mkdir(parents=True)
@@ -68,6 +69,13 @@ def make_job(jobs_dir: Path, *, steps, reward=None, exc=None, exc_msg="", with_t
         (trial_dir / "verifier" / "test-stdout.txt").write_text(default if verifier_stdout is None else verifier_stdout)
     logs = trial_dir / "agent"
     logs.mkdir()
+    # The S0 agent writes this record (counts and names only) after purging the host-side verifier dir.
+    if purge != "ABSENT":
+        rec = {"status": "purged", "count": 0, "names": [], "remaining_after": 0, "failure_count": 0} if purge == "default" else purge
+        (logs / "verifier_purge_record.json").write_text(json.dumps(rec))
+    for name in extra_verifier_files:
+        (trial_dir / "verifier").mkdir(exist_ok=True)
+        (trial_dir / "verifier" / name).write_text('{"reward": 1}')
     (logs / "aas_steps.jsonl").write_text("".join(json.dumps(s) + "\n" for s in steps))
 
 

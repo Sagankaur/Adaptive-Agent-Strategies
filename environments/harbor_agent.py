@@ -39,6 +39,7 @@ except ImportError:  # Keep project modules importable without the optional Harb
         def version(self) -> str:
             return "0.1.0"
 
+from environments.verifier_dir_purge import purge_for_logs_dir
 from llm.async_openai_compatible import AsyncChatResponse, AsyncOpenAICompatibleModel
 from strategy_schema.model import Check, Probe, Strategy
 
@@ -137,6 +138,10 @@ SYSTEM_PROMPT_SUFFIX = (
 def render_system_prompt(strategy: Strategy) -> str:
     """Exact system prompt sent to the model (hashed by the pilot runner)."""
     return strategy.render() + SYSTEM_PROMPT_SUFFIX
+
+
+class HarborVerifierPurgeError(RuntimeError):
+    """The host-side verifier directory could not be purged after the agent finished (fail closed)."""
 
 
 class HarborContextGuardStop(RuntimeError):
@@ -388,7 +393,26 @@ class HarborStrategyAgent(BaseAgent):
                 "aas_output_cap": self._output_cap,
                 "aas_context_limit": self._context_limit,
                 "aas_token_count_routes": dict(TOKEN_COUNT_ROUTES),
+                "aas_verifier_purge": self._purge_summary(),
             }
+
+    def _purge_summary(self) -> dict[str, Any] | None:
+        purge = getattr(self, "_purge", None)
+        if purge is None:
+            return None
+        return {"status": purge["status"], "count": purge["count"], "names": purge["names"],
+                "remaining_after": purge["remaining_after"], "failure_count": len(purge["failures"])}
+
+    def _purge_verifier_dir(self) -> None:
+        """Purge the host-side trial verifier dir (counts and names only) and write ``verifier_purge_record.json`` next to the
+        step log for the runner. Never raises; the verdict is applied by ``run`` after the finally block."""
+        self._purge = purge_for_logs_dir(self.logs_dir)
+        try:
+            Path(self.logs_dir).mkdir(parents=True, exist_ok=True)
+            (Path(self.logs_dir) / "verifier_purge_record.json").write_text(json.dumps(self._purge_summary()), encoding="utf-8")
+        except OSError:
+            self._purge = {**self._purge, "status": "failed", "failures": self._purge["failures"] + [
+                {"name": "<record>", "error": "OSError"}]}
 
     async def _count_prompt_tokens(
         self, messages: Sequence[Mapping[str, Any]], max_output_tokens: int
@@ -421,7 +445,14 @@ class HarborStrategyAgent(BaseAgent):
                 self._outcome = f"error:{type(exc).__name__}"
             raise
         finally:
+            # Before Harbor's verifier starts: remove anything the agent put into the host-side verifier dir
+            # (a planted reward.json would be preferred over the verifier's reward.txt; see verifier_dir_purge.py).
+            self._purge_verifier_dir()
             self._publish_context(context)
+        if self._purge["status"] == "failed":  # reached only without another exception; fail closed
+            self._outcome = "error:HarborVerifierPurgeError"
+            self._publish_context(context)
+            raise HarborVerifierPurgeError("verifier directory purge failed")
 
     async def _run_loop(self, instruction: str, environment: Any, context: Any) -> None:
         strategy = self._strategy
