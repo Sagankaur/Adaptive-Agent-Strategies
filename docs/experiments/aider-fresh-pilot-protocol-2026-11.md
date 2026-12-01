@@ -128,3 +128,26 @@ Decided by the researcher ("use recommendation"); reasoning below. Values become
 | Lyric rule | Keep the three already excluded (beer-song, food-chain, bottle-song). Keep proverb. | The exclusion concerns tasks whose text a model can recall verbatim. proverb builds a sentence list from input; that is logic, not recall. Revisit if the draw includes it and the run looks like recall. |
 | GPU | L40S, the same type for all chunks | 48 GB holds the MXFP4 20B model plus a 32k context. Mixing GPU types across chunks would confound time and possibly output. Check `sinfo` availability before submit; if L40S is unavailable, switch the whole run, not one chunk. Availability is an assumption I have not checked. |
 | Visible-test check in S0 | OFF | The Aider tests are the verifier. Letting the agent run them requires them in its workspace, which contradicts gate 6 (verifier isolation). The pilot S0 is "S0 minus run_visible_tests" (DECISIONS.md Entry 31). |
+
+## Addendum: freeze record (2026-12-01; status: FROZEN for the code and values below, run not yet started)
+
+Code frozen at commit `d3c06d36d6fb215f05c1b50d4914215ea3f46ec3` (branch experiment-aider-nonqwen-pilot). The cluster checkout is at that commit with a clean tree. Later commits on the branch are docs only; the run uses the cluster checkout, not the branch head.
+
+| Item | Value |
+|---|---|
+| N / seed / seed root | 15 / 20261130 / 20261130 |
+| Draw sha256 | ff4e687c523ed61a7a91897da6eafe46c07bac6c47baf5ee6a9770f9d2367ca6 |
+| Pool sha256 (26 tasks) | 8c686324ff2a36b71d10e9dbcfc530a47ecf191fe0fe12b9f817e5a806e2d2f3 |
+| Sample | book-store, bowling, connect, dominoes, dot-dsl, forth, list-ops, paasio, phone-number, sgf-parsing, simple-linked-list, transpose, tree-building, two-bucket, zebra-puzzle (lifecycle task: affine-cipher, never scored) |
+| Chunks | 4, 4, 4, 3 (indices 0-3, 4-7, 8-11, 12-14); 2 h per job (QOS short) |
+| Output cap | 4096 tokens per request |
+| GPU | L40S for all chunks |
+| Task manifest sha256 | b58dd8abda30b088584e2307cb5907bca4cbced3e3004a888e715ce922e3e9d1 (task root regenerated, byte-identical manifest) |
+| Task SIF / UDS patch sha256 | 1188aca02532530596e5e2c4642244ebb1020469ef489fe60ed55a5ea8ec56d8 / cc0aa94d13de99681d727b110e96e36ed246a8085a851f25a40d659f919fd48f |
+| S0 sha256 | 0baa253b86c23baa50feb6269eae89227df6adea0299638ad9e704cf40d6ecac (60 steps, 64,000 tokens, 1,200 s; visible-test check off) |
+| System-prompt sha256 | d83c69932d1fb64eae533f10236997d5d8beb5a76a424764f81f816edc3e6652 |
+| Gate evidence (all validated at this commit, no provisional flag) | gate 7 (job 5048992), gate 6 argv-mode final, reward-tamper probe (job 5048996), lifecycle rerun (job 5049003: PASS with review flag, kill/purge records present, verifier still produced its files) |
+
+Known limits carried into the run (see implementation notes section 9): a determined adversarial agent is out of scope; the pre-verifier kill and purge were observed to work in one probe and one lifecycle run, not shown to always work; tests/conftest tampering that yields a genuine pass is only flagged for review; only one sample task was used for the isolation probes; the lifecycle run did not exercise the context-window guard or an agent-exception path (Harbor skipping the verifier after an exception is unobserved); evidence expires after 6 h and needs regenerating for later chunks.
+
+Pre-condition recorded in DECISIONS.md Entry 31: Prof. Abdelrazek is to be informed, and the pilot does not start if he objects. As of this record no reply from him is on file.

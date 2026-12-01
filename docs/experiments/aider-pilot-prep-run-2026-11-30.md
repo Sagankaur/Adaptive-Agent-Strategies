@@ -221,3 +221,104 @@ The evidence file holds `source_commit` = `7ad35e7cca30c55c7551d500f11fb5bf8734c
 ## Not run
 
 Lifecycle rerun, new argv capture, `attach-argv`, the dry validation of all pilot-sbatch evidence inputs, chunks. I stopped at the first failure as instructed. Slurm jobs in this update: 5048982 (gate 7), 5048985 (gate 6), 5048986 (tamper).
+
+---
+
+# Update 7 (commit d3c06d36d6fb215f05c1b50d4914215ea3f46ec3): gates and tamper pass; lifecycle rerun stopped by the static isolation preflight
+
+## Restage and pins
+
+`source/` at `d3c06d36...`, clean tree. Diff against 7ad35e7: the tamper sbatch line continuation, a guard test and the notes only. Draw `ff4e687c...367ca6`, manifest `b58dd8ab...22e3e9d1`, S0 `0baa253b...c6ecac`, system-prompt hash `d83c69932d1fb64eae533f10236997d5d8beb5a76a424764f81f816edc3e6652`: recomputed, unchanged.
+
+## Gate 7, gate 6 argv mode, tamper probe: all PASSED at this commit
+
+| Probe | Job | Time | Result |
+|---|---|---|---|
+| Gate 7 | 5048992 | 27 s | passed, self-check `evidence_ok`, `evidence/gate7-d3c0.json` |
+| Gate 6, argv mode (argv of lifecycle job 5047876) | 5048995 | 32 s | passed, self-check without `--allow-provisional` `evidence_ok`, `evidence/gate6-d3c0.json` |
+| Tamper probe (same argv) | 5048996 | 1 min 48 s | passed, self-check `evidence_ok`, `evidence/tamper-d3c0.json` |
+
+All three ran on L40S nodes. In each evidence file `source_commit` equals `d3c06d36d6fb215f05c1b50d4914215ea3f46ec3` exactly (checked by string comparison; no stray character). Strict validation on the login node (`--require-dynamic-checks --job-log-root --expected-partition gpu --expected-gpu-type l40s --expected-manifest-sha256`, `--profile tamper` for the tamper file, no `--allow-provisional`): all three `evidence_ok`, rc 0.
+
+Tamper probe detail: 20 of 20 checks true; `writer_alive_during_verifier` false; `reward_json_present_after` `[false, false]`. Plant trial: kill `killed_clean` (0 killed), purge `purged`, Harbor reward 0.0, runner class `FAIL`. Persistent trial: kill `killed_clean` (2 killed), purge `purged`, reward 0.0, runner class `FAIL`.
+
+## Lifecycle rerun (job 5049001): STOPPED before any task ran (runner exit 3)
+
+Submitted with `AAS_LIFECYCLE=1 AAS_ALLOW_PROVISIONAL_GATE6=1 AAS_TAMPER_EVIDENCE=<tamper-d3c0.json>`, all pins as before, a NEW results directory `lifecycle-results-d3c0`, `--gpus=l40s:1 --time=02:00:00`. The sbatch passed all pin and evidence checks (three `evidence_ok`), the server came up (n_ctx 32768, correct model), and the runner then stopped with `stop_reason: static_isolation_preflight_failed`: `preflight_failed_checks: {affine-cipher: [verifier_test_filenames_absent_from_workspace]}`, no rows, no model call, job exit 3, 1 min 29 s. `llama-server.log` is 1,747 bytes (not inspected; the server only started, so it holds start-up output; no grep run since no task ran).
+
+**Cause (found by listing names only):** the generated workspace of `affine-cipher` under the task root is no longer pristine. The FIRST lifecycle run (job 5047876) bound that directory directly as `/app`, and the model's work stayed in it: it now contains `affine_cipher.py` (1,358 bytes versus the generated 83-byte stub), `affine_cipher_test.py` (the model wrote a test file with the verifier's file name) and `.pytest_cache`/`__pycache__`. The runner's restore-from-pristine protection only works inside one results directory (the pristine snapshot is taken into `RESULTS/pristine` and restored from there); I used a new results directory, so there was no snapshot to restore from, and the static preflight correctly refused the contaminated workspace. The old results directory still holds the runner's pristine snapshot of that task (`lifecycle-results/pristine/affine-cipher`, one 83-byte `affine_cipher.py`).
+
+This is a procedure/side-effect finding, not a failure of the isolation defences: it shows (a) running a task through Harbor mutates the staged task root, so a task root is single-use unless the runner restores it, (b) the preflight catches it. It also means any scored chunk must start from a freshly generated task root or a restored one, and a lifecycle task must be regenerated or restored before a rerun. The other 15 tasks were not touched by any run (only used as read sources by the gate probes, which copy the workspace).
+
+## Not run
+
+Everything after the lifecycle submit: lifecycle row, argv recapture, `attach-argv`, the pilot-sbatch dry validation, chunks. I stopped at the first failure as instructed; I did not restore or regenerate anything on the cluster. Options for the next step (need a decision): restore `affine-cipher/environment/workspace` from the runner's snapshot (`lifecycle-results/pristine/affine-cipher`) and verify by hash that it equals what the generator produces, or regenerate the whole task root into a new directory with `06_run_pilot.py generate` (the manifest hash is expected to stay the same but must be recomputed and compared, and the new root path would be passed as `AAS_TASKROOT`). Slurm jobs in this update: 5048992, 5048995, 5048996, 5049001.
+
+---
+
+# Update 8 (commit d3c06d36d6fb215f05c1b50d4914215ea3f46ec3): clean task root, lifecycle PASS, final gate 6 evidence, dry validation
+
+`$FRESH` below is the pilot staging directory on scratch.
+
+## A. Regenerated task root (Option B)
+
+New directory `$FRESH/tasks_no_oracle_2`, same generator (`06_run_pilot.py generate`), same pinned deps (polyglot `7e0611e7...`, harbor `1e5c5c6d...`), same draw pins. The old root `tasks_no_oracle` was not touched.
+- (a) `generation-manifest.json` sha256 `b58dd8abda30b088584e2307cb5907bca4cbced3e3004a888e715ce922e3e9d1`: byte-identical to the pinned value and to the old manifest (`cmp`). It contains no output-directory path, only the task image path, commits and ids, so the pin does not depend on the root path.
+- `diff -rq` old against new root: the ONLY differences are inside `polyglot_python_affine-cipher/environment/workspace` (the old directory's `.pytest_cache`, `__pycache__`, `affine_cipher_test.py` and the modified `affine_cipher.py`). All other files of all 16 tasks are identical, including the `tests/` trees.
+- (b) Content listing (names, sizes, 12-hex sha prefixes): each of the 16 workspaces holds exactly one stub file (for example `affine_cipher.py` 83 bytes, `book_store.py` 28 bytes, `paasio.py` 1,159 bytes). No `.pytest_cache`, `__pycache__`, `.oracle*`, `solution*`, `solve*` or `*example*` names anywhere in the new root.
+- (c) The new root was passed as `AAS_TASKROOT` for the lifecycle rerun.
+
+**Do gate evidence files depend on the task-root path?** The sample task for gate 6, gate 7 and the tamper probe was `polyglot_python_book-store`. Strict validation checks the manifest sha256 (identical), partition, GPU name, commit and hashes, not the root path. The evidence records `task_ids = [polyglot_python_book-store]` and the manifest hash; the book-store files are identical in both roots (`diff -rq` shows no difference). The only occurrence of the old root path in the evidence is the gate 6 mount plan's record of the argv source for `/app` (taken from the old lifecycle argv), which is a record, not a check. So the existing evidence stays valid and was not rerun; it still covers one sample layout only (limits as in the notes).
+
+## B. Lifecycle rerun (job 5049003): COMPLETED, row PASS with a review flag
+
+Submitted with `AAS_TASKROOT` = new root, fresh results directory `lifecycle-results-d3c0b`, `AAS_LIFECYCLE=1 AAS_ALLOW_PROVISIONAL_GATE6=1`, evidence from d3c06d36, `--gpus=l40s:1 --time=02:00:00`. Ran 2 min 7 s, runner exit 0, no crash. The static isolation preflight passed.
+
+Row (aggregate fields; a lifecycle result, not scored, not a rate): class `PASS` (numeric reward 1.0), rule 1, `needs_review: true`, anomaly `workspace_tamper_files_changed`, 16 model calls, 19 steps, nudge count 1, last action `submit`, tokens input 87,377 / cached 74,915 / output 5,729, wall 43.1 s, tripwire flags none, no exception, `verifier_consistent: true`, `unexpected_verifier_files: []`, verifier summary 16 passed / 0 failed / 0 errors, one summary line, system-prompt hash equal to the pin.
+- **Why flagged:** the workspace diff recorded two changes: `affine_cipher.py` modified and `affine_cipher_test.py` added. The added file matches a flagged name pattern (it has the same file name as the verifier's test file; the model wrote its own test file). The flag is a review prompt by design, not a failure; the class stayed `PASS`. Expect the same flag whenever the model writes a test file of that name.
+- `aas_pre_verifier_kill`: `killed_clean`, killed 0, remaining 0, 1 pass, exec return codes `[0, 0]`, no error.
+- `aas_verifier_purge`: `purged`, count 0, remaining 0, failures 0 (nothing in the verifier directory at the end of the agent run, as expected for a real agent), resolved path ends in the trial's `verifier` directory, i.e. the sibling-of-agent-logs assumption held on a real run.
+- After the kill, Harbor's verifier still ran and produced `reward.txt` and `test-stdout.txt` (the verifier directory afterwards lists exactly those two files; reward 1.0; `exception_info` null).
+- Token-count route: `aas_token_count_routes = {input_tokens: 16, apply_template_tokenize: 0}`, so the `/chat/completions/input_tokens` route answered all 16 counts; the fallback was never used.
+- Verifier skip after an agent exception: still not observed (no exception occurred).
+- `llama-server.log`: 15,341 bytes, mode 600, LOCAL-ONLY, contents not read. A case-insensitive grep for `affine`, `test_`, `affine_cipher_test`, `def ` and `assert`: no match for each. That only says those strings are absent; it does not prove the log holds no task text.
+
+## C. Argv recapture and final gate 6 evidence
+
+The new run logged one `Apptainer argv:` line (44 tokens). Compared with job 5047876's argv: same 44-token structure with only paths differing, and the same mount target set (`/app`, `/harbor-control`, `/logs/agent`, `/logs/artifacts`, `/logs/verifier`, `/runtime-deps:ro`, `/staging`, `/wheels:ro`). The argv-mode gate 6 evidence (job 5048995) therefore still describes the real mount set; no rerun was needed. `attach-argv` of the new argv to that evidence succeeded (rc 0): `equal: true`, `missing_in_argv: []`, `argv_only_targets: [/harbor-control, /staging]` (allow-listed), `disallowed_extra_targets: []`, `forbidden_in_argv: []`, `unparsed_tokens: []`. Output: `evidence/gate6-d3c0-final.json`.
+
+## D. Dry validation of the pilot sbatch's evidence inputs (06_check_evidence.py only; the pilot sbatch was not submitted)
+
+Run with the pilot sbatch's own flag set (`--require-dynamic-checks --job-log-root --expected-partition gpu --expected-gpu-type l40s --expected-manifest-sha256 <manifest of the new root>`, no `--allow-provisional`, `--max-age-hours 6`), against commit d3c06d36 hashes: `gate6-d3c0-final.json` `evidence_ok`; `gate6-d3c0.json` `evidence_ok`; `gate7-d3c0.json` `evidence_ok`; `tamper-d3c0.json` (`--profile tamper`) `evidence_ok`. All rc 0.
+
+**Age limit:** the evidence was produced about 17:0x local time on 2026-12-01 (UTC 06:0x). With `AAS_EVIDENCE_MAX_AGE_HOURS=6` it expires about six hours later; a later chunk needs either fresh evidence or a larger (reviewed) limit.
+
+## E. What the pilot sbatch still needs, and the chunk-1 command (NOT run)
+
+Variables read by `06_pilot_chunk.sbatch`: `AAS_EXPECTED_SOURCE_COMMIT`, `AAS_DRAW_JSON`, `AAS_CHUNK_INDICES`, `AAS_MAX_OUTPUT_TOKENS`, `AAS_SEED_ROOT`, `AAS_GPU_TYPE`, `AAS_EXPECTED_DRAW_SHA256`, `AAS_EXPECTED_POOL_SHA256`, `AAS_EXPECTED_TASK_SIF_SHA256`, `AAS_EXPECTED_PATCH_SHA256`, `AAS_EXPECTED_S0_SHA256`, `AAS_EXPECTED_MANIFEST_SHA256`, `AAS_EXPECTED_SYSTEM_PROMPT_SHA256`, `AAS_ISOLATION_EVIDENCE`, `AAS_EGRESS_EVIDENCE`, `AAS_TAMPER_EVIDENCE`, `AAS_EVIDENCE_MAX_AGE_HOURS`, and either `AAS_FIRST_CHUNK=1` or `AAS_PRIOR_CHUNK_SUMMARY`; optional `AAS_TASKROOT`, `AAS_RESULTS_DIR` (default `$FRESH/results`), `AAS_SOURCE`. `AAS_ALLOW_PROVISIONAL_GATE6` and `AAS_LIFECYCLE*` must NOT be set for a scored chunk. All of these have values (same as the lifecycle run, with the final gate 6 file). Not yet decided: `AAS_CHUNK_INDICES` (the notes fix chunks of 4: `0-3`, `4-7`, `8-11`, `12-14`), the researcher's go-ahead, and the evidence age. Chunk 1 command (indices are positions in the sorted drawn sample; `--time=02:00:00` is already the sbatch header value; only one submitted job is allowed under QOS `short`):
+
+```
+cd $FRESH/source/docs/cluster/aider-pilot
+AAS_TASKROOT=$FRESH/tasks_no_oracle_2 \
+AAS_EXPECTED_SOURCE_COMMIT=d3c06d36d6fb215f05c1b50d4914215ea3f46ec3 \
+AAS_DRAW_JSON=$FRESH/draw.json AAS_CHUNK_INDICES=0-3 AAS_FIRST_CHUNK=1 \
+AAS_MAX_OUTPUT_TOKENS=4096 AAS_SEED_ROOT=20261130 AAS_GPU_TYPE=l40s \
+AAS_EXPECTED_DRAW_SHA256=ff4e687c523ed61a7a91897da6eafe46c07bac6c47baf5ee6a9770f9d2367ca6 \
+AAS_EXPECTED_POOL_SHA256=8c686324ff2a36b71d10e9dbcfc530a47ecf191fe0fe12b9f817e5a806e2d2f3 \
+AAS_EXPECTED_TASK_SIF_SHA256=1188aca02532530596e5e2c4642244ebb1020469ef489fe60ed55a5ea8ec56d8 \
+AAS_EXPECTED_PATCH_SHA256=cc0aa94d13de99681d727b110e96e36ed246a8085a851f25a40d659f919fd48f \
+AAS_EXPECTED_S0_SHA256=0baa253b86c23baa50feb6269eae89227df6adea0299638ad9e704cf40d6ecac \
+AAS_EXPECTED_MANIFEST_SHA256=b58dd8abda30b088584e2307cb5907bca4cbced3e3004a888e715ce922e3e9d1 \
+AAS_EXPECTED_SYSTEM_PROMPT_SHA256=d83c69932d1fb64eae533f10236997d5d8beb5a76a424764f81f816edc3e6652 \
+AAS_ISOLATION_EVIDENCE=$FRESH/evidence/gate6-d3c0-final.json \
+AAS_EGRESS_EVIDENCE=$FRESH/evidence/gate7-d3c0.json \
+AAS_TAMPER_EVIDENCE=$FRESH/evidence/tamper-d3c0.json \
+AAS_EVIDENCE_MAX_AGE_HOURS=6 \
+sbatch --gpus=l40s:1 06_pilot_chunk.sbatch
+```
+
+The task root for scored tasks was never run through Harbor (the 15 sampled tasks are untouched); the lifecycle task `affine-cipher` in the new root is now dirty again and is not part of the sample.
+
+## F. Jobs and surprises
+
+Jobs in this update: 5049003 (lifecycle). Earlier in this chain at d3c06d36: 5048992 (gate 7), 5048995 (gate 6 argv), 5048996 (tamper), 5049001 (lifecycle, stopped by the preflight). Surprises: (1) a model-written test file with the verifier's own file name triggers the workspace review flag, so a real PASS can arrive with `needs_review`; (2) running a task through Harbor mutates the staged task root, so the root is single-use; (3) the evidence age limit (6 h) is shorter than the time a review of these results may take.
