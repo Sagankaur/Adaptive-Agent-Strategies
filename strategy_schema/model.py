@@ -69,6 +69,9 @@ class Check(StrEnum):
     RUN_TASK_EXAMPLE = "run_task_example"
     REREAD_INSTRUCTIONS_CHECKLIST = "reread_instructions_checklist"
     CHECK_OUTPUT_ARTIFACTS = "check_output_artifacts"
+    # Pilot 2 (hand-written S1): the agent MAY call a run_tests tool. Unlike the other checks it is never run
+    # automatically before submit; it only exposes the tool (environments/run_tests_tool.py).
+    RUN_TESTS_TOOL = "run_tests_tool"
 
 
 class VerifyWhen(StrEnum):
@@ -356,14 +359,21 @@ class Strategy(_Frozen):
         if m.lessons_k > 0:
             lines.append(f"Use up to {m.lessons_k} lessons from lesson store {m.lesson_store_version}.")
 
-        if v.verification_required and v.checks:
+        automatic = [c for c in v.checks if c != Check.RUN_TESTS_TOOL]
+        if v.verification_required and automatic:
             when = "before submitting" if v.when == VerifyWhen.BEFORE_SUBMIT else "after each sub-goal"
             lines.append(
-                f"Verification: {when}, run these checks: " + ", ".join(v.checks) + ". "
+                f"Verification: {when}, run these checks: " + ", ".join(automatic) + ". "
                 f"After a failed check you may go back to fixing at most {v.max_verify_cycles} times."
             )
         else:
             lines.append("Verification: none required.")
+        if Check.RUN_TESTS_TOOL in v.checks:
+            lines.append(
+                "Test feedback: you may call the run_tests tool (it takes no arguments) to run the task's checking "
+                "tests on your current solution. It returns only the end of the test output, can be called a "
+                "limited number of times, and each call uses one step."
+            )
 
         retry_on = ", ".join(sorted(r.retry_on)) or "nothing"
         lines.append(

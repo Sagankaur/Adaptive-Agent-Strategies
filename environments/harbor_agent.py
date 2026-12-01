@@ -41,7 +41,10 @@ except ImportError:  # Keep project modules importable without the optional Harb
 
 from environments.container_process_kill import kill_container_processes, summarize_kill
 from environments.verifier_dir_purge import purge_for_logs_dir, summarize_purge, write_json_record_safely
+from environments.run_tests_tool import TOOL_NAME as RUN_TESTS_TOOL_NAME
+from environments.run_tests_tool import RunTestsConfig, RunTestsTool
 from llm.async_openai_compatible import AsyncChatResponse, AsyncOpenAICompatibleModel
+from llm.openai_compatible import ProviderError
 from strategy_schema.model import Check, Probe, Strategy
 
 _TOOLS: list[dict[str, Any]] = [
@@ -72,6 +75,37 @@ _TOOLS: list[dict[str, Any]] = [
         },
     },
 ]
+# Observed in pilot 1 (4 of 15 runs): llama.cpp's chat-output parser answered HTTP 500 with this message after a short
+# generation. The wording is an EXACT substring check on the error text; any other 500 is not retried.
+PEG_NATIVE_FORMAT_MESSAGE = "does not match the expected peg-native format"
+_HTTP_STATUS_IN_ERROR = re.compile(r"returned HTTP ([0-9]{3})")
+
+
+def is_peg_native_format_500(exc: BaseException) -> bool:
+    """True for the ProviderError of an HTTP 500 whose body contains the exact peg-native wording."""
+    if not isinstance(exc, ProviderError):
+        return False
+    text = str(exc)
+    match = _HTTP_STATUS_IN_ERROR.search(text)
+    return bool(match and match.group(1) == "500" and PEG_NATIVE_FORMAT_MESSAGE in text)
+
+
+def run_tests_tool_definition(config: RunTestsConfig) -> dict[str, Any]:
+    """The S1 tool schema; the frozen numbers are in the description so the model can plan with them."""
+    return {
+        "type": "function",
+        "function": {
+            "name": RUN_TESTS_TOOL_NAME,
+            "description": (
+                "Run the task's checking tests against your current solution. Returns exit code and only the last "
+                f"{config.tail_chars} characters of the test output. At most {config.max_calls} calls per task; "
+                f"each call uses one step, counts against your time and has a {config.timeout_s} s time limit."
+            ),
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+    }
+
+
 _HIDDEN_PATH_MARKERS = ("tests/", "tests\\", "solution/", "solution\\", "/logs/verifier", "reward.txt")
 _PATH_TOKEN = re.compile(r"(?:^|[\s./])(?:tests|solution)(?:$|[\s/\\.])", re.IGNORECASE)
 _URL_TOKEN = re.compile(r"(?:\b[a-z][a-z0-9+.-]*://|(?<![\w@])www\.)\S+", re.IGNORECASE)
@@ -166,6 +200,10 @@ class HarborContextGuardStop(RuntimeError):
         self.output_cap = output_cap
         self.margin = margin
         self.context_limit = context_limit
+
+
+class HarborRunTestsCleanupError(RuntimeError):
+    """The run_tests scratch dir was not deleted or a copy of a test file was found afterwards (fail closed)."""
 
 
 class HarborContextGuardUnavailable(RuntimeError):
@@ -283,6 +321,38 @@ class HarborStrategyAgent(BaseAgent):
             raise HarborAgentConfigurationError(f"{key} must be a positive integer")
         return value
 
+    def _optional_nonneg_int(self, key: str, default: int = 0) -> int:
+        raw = self._setting(key)
+        if raw is None or str(raw).strip() == "":
+            return default
+        try:
+            value = int(str(raw).strip())
+        except ValueError as exc:
+            raise HarborAgentConfigurationError(f"{key} must be an integer") from exc
+        if value < 0:
+            raise HarborAgentConfigurationError(f"{key} must be non-negative")
+        return value
+
+    def _run_tests_config(self, strategy: Strategy) -> RunTestsConfig | None:
+        """Only a strategy that lists Check.RUN_TESTS_TOOL gets the tool; then every setting is required (no defaults)."""
+        if Check.RUN_TESTS_TOOL not in strategy.verification.checks:
+            return None
+        source = self._setting("AAS_RUN_TESTS_SOURCE")
+        if not source or not str(source).strip():
+            raise HarborAgentConfigurationError("AAS_RUN_TESTS_SOURCE is required by a strategy with run_tests_tool")
+        values = {}
+        for key in ("AAS_RUN_TESTS_MAX_CALLS", "AAS_RUN_TESTS_TAIL_CHARS", "AAS_RUN_TESTS_TIMEOUT_S"):
+            value = self._optional_positive_int(key)
+            if value is None:
+                raise HarborAgentConfigurationError(f"{key} is required by a strategy with run_tests_tool")
+            values[key] = value
+        return RunTestsConfig(
+            source_dir=Path(str(source)).expanduser(),
+            max_calls=values["AAS_RUN_TESTS_MAX_CALLS"],
+            tail_chars=values["AAS_RUN_TESTS_TAIL_CHARS"],
+            timeout_s=values["AAS_RUN_TESTS_TIMEOUT_S"],
+        )
+
     @property
     def nudge_count(self) -> int:
         """Number of "Protocol error" nudges sent in this episode."""
@@ -384,6 +454,14 @@ class HarborStrategyAgent(BaseAgent):
         if self._context_limit is not None and self._output_cap is None:
             raise HarborAgentConfigurationError("AAS_CONTEXT_LIMIT requires AAS_MAX_OUTPUT_TOKENS")
         self._model_name_for_count = self.model_name or self._setting("AAS_MODEL") or ""
+        self._provider_retry_max = self._optional_nonneg_int("AAS_PROVIDER_RETRY_MAX", 0)
+        self._provider_retries = 0
+        rt_config = self._run_tests_config(self._strategy)
+        self._run_tests: RunTestsTool | None = RunTestsTool(rt_config) if rt_config is not None else None
+        self._tools: list[dict[str, Any]] = (
+            list(_TOOLS) if rt_config is None else [*_TOOLS, run_tests_tool_definition(rt_config)]
+        )
+        self._tools_sha256 = hashlib.sha256(json.dumps(self._tools, sort_keys=True).encode()).hexdigest()
         if not hasattr(self, "prompt_token_counter"):
             self.prompt_token_counter: PromptTokenCounter | None = None
         self._started = time.monotonic()
@@ -398,6 +476,10 @@ class HarborStrategyAgent(BaseAgent):
                 "aas_output_cap": self._output_cap,
                 "aas_context_limit": self._context_limit,
                 "aas_token_count_routes": dict(TOKEN_COUNT_ROUTES),
+                "aas_provider_retry_max": self._provider_retry_max,
+                "aas_provider_retries": self._provider_retries,
+                "aas_tools_sha256": self._tools_sha256,
+                "aas_run_tests": None if self._run_tests is None else self._run_tests.summary(),
                 "aas_verifier_purge": self._purge_summary(),
                 "aas_pre_verifier_kill": summarize_kill(getattr(self, "_kill", None)),
             }
@@ -431,10 +513,10 @@ class HarborStrategyAgent(BaseAgent):
                 root,
                 self._model_name_for_count,
                 messages,
-                _TOOLS,
+                self._tools,
                 max_output_tokens,
             )
-        value = counter(messages, _TOOLS, max_output_tokens)
+        value = counter(messages, self._tools, max_output_tokens)
         if inspect.isawaitable(value):
             value = await value
         return int(value)
@@ -518,15 +600,7 @@ class HarborStrategyAgent(BaseAgent):
                     raise HarborContextGuardStop(
                         prompt_count, request_cap, self._context_margin, self._context_limit
                     )
-            try:
-                response = await model.complete(
-                    messages,
-                    tools=_TOOLS,
-                    max_output_tokens=request_cap,
-                )
-            except Exception as exc:
-                self._write_step(None, "model_error", None, f"{type(exc).__name__}: {exc}", None)
-                raise
+            response = await self._complete_with_retry(model, messages, request_cap, strategy)
             self._tokens += response.output_tokens
             if hasattr(context, "n_input_tokens"):
                 context.n_input_tokens = (context.n_input_tokens or 0) + response.input_tokens
@@ -555,7 +629,7 @@ class HarborStrategyAgent(BaseAgent):
                     if not isinstance(args.get("answer"), str):
                         raise HarborAgentProtocolError(f"submit call {call.id!r} requires a string answer")
                     check_budget = (
-                        len(strategy.verification.checks)
+                        len([c for c in strategy.verification.checks if c != Check.RUN_TESTS_TOOL])
                         if strategy.verification.verification_required
                         else 0
                     )
@@ -587,6 +661,21 @@ class HarborStrategyAgent(BaseAgent):
                     self._step_index += 1
                     self._outcome = "submitted"
                     return
+                if call.name == RUN_TESTS_TOOL_NAME and self._run_tests is not None:
+                    text, rt_code, record = await self._run_tests_call(environment, strategy)
+                    counts = {k: record.get(k) for k in ("passed", "failed", "errors", "skipped")}
+                    # Counts only in the log; the model got the tail, which is never written to disk by this agent.
+                    self._write_step(
+                        response, RUN_TESTS_TOOL_NAME, call.id,
+                        f"run_tests call={record['call']} outcome={record['outcome']} rc={rt_code} counts={counts}",
+                        rt_code, args, extra={"run_tests": record},
+                    )
+                    messages.append({"role": "tool", "tool_call_id": call.id, "content": f"exit={rt_code}\n{text}"})
+                    self._step_index += 1
+                    if self._step_index >= max_steps:
+                        return
+                    continue
+                tripwire_flags: list[str] = []  # pilot-1 code left this unbound for a disallowed tool (UnboundLocalError)
                 if call.name != "terminal" or "bash" not in allowed_tools:
                     observation, return_code = "Tool is not allowed by the strategy.", 126
                 else:
@@ -656,6 +745,46 @@ class HarborStrategyAgent(BaseAgent):
                 if self._step_index >= max_steps:
                     return
 
+    async def _complete_with_retry(
+        self, model: Any, messages: list[dict[str, Any]], request_cap: int, strategy: Strategy
+    ) -> AsyncChatResponse:
+        """One model request; the peg-native-format HTTP 500 is retried with the SAME messages up to the frozen K.
+
+        Each attempt is a new request (the client advances its seed, so the retry is not a replay of the failed
+        sample). A failed attempt returns no usage, so its tokens are not observable and are charged as 0 (the wall
+        clock they took is charged by the loop's own clock); tokens of the attempt that succeeds count as usual.
+        When the retries are used up, or the wall budget is gone, the original error is written as the usual
+        ``model_error`` row and re-raised, so the run ends UNSCORED_PROVIDER as before. Rows record counts only.
+        """
+        attempts = 0
+        while True:
+            try:
+                return await model.complete(messages, tools=self._tools, max_output_tokens=request_cap)
+            except Exception as exc:
+                elapsed = time.monotonic() - self._started
+                if (not is_peg_native_format_500(exc) or attempts >= self._provider_retry_max
+                        or elapsed >= strategy.budget.max_wall_s):
+                    # ``extra`` only when retries happened: the synthetic 05 check replaces _write_step with a
+                    # narrower signature and never configures retries.
+                    kwargs = {"extra": {"provider_retries": attempts}} if attempts else {}
+                    self._write_step(None, "model_error", None, f"{type(exc).__name__}: {exc}", None, **kwargs)
+                    raise
+                attempts += 1
+                self._provider_retries += 1
+                self._write_step(None, "model_retry", None, "provider_retry:peg_native_format_500", None,
+                                 extra={"provider_retry": {"attempt": attempts, "max": self._provider_retry_max}})
+                model.timeout_s = min(model.timeout_s, strategy.budget.max_wall_s - elapsed)
+
+    async def _run_tests_call(self, environment: Any, strategy: Strategy) -> tuple[str, int | None, dict[str, Any]]:
+        assert self._run_tests is not None
+        remaining = strategy.budget.max_wall_s - (time.monotonic() - self._started)
+        result = await self._run_tests.run(environment, remaining)
+        if not result.cleanup_ok:
+            self._write_step(None, RUN_TESTS_TOOL_NAME, None, "run_tests cleanup NOT verified", None,
+                             extra={"run_tests": result.record})
+            raise HarborRunTestsCleanupError("run_tests scratch cleanup or residue scan failed")
+        return result.model_text, result.return_code, result.record
+
     async def _run_probes(self, environment: Any, strategy: Strategy) -> list[str]:
         """Run only safe, configured probes; never enumerate or execute hidden tests."""
         results: list[str] = []
@@ -704,6 +833,8 @@ class HarborStrategyAgent(BaseAgent):
         details: list[str] = []
         shell_allowed = "bash" in {str(tool) for tool in strategy.tool_policy.tools_allowed}
         for check in strategy.verification.checks:
+            if check == Check.RUN_TESTS_TOOL:  # a tool the agent may call, not an automatic pre-submit check
+                continue
             if self._step_index >= strategy.budget.max_steps:
                 break
             variable = f"AAS_CHECK_{check.value.upper()}"
@@ -748,10 +879,12 @@ class HarborStrategyAgent(BaseAgent):
         action_args: Mapping[str, Any] | None = None,
         *,
         tripwire_flags: list[str] | None = None,
+        extra: Mapping[str, Any] | None = None,
     ) -> None:
         self._append_log(
             self._step_log,
             {
+                **(extra or {}),
                 "run_id": self._run_id,
                 "harbor_trial_id": self._trial_id,
                 "step": self._step_index,

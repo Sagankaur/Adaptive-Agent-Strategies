@@ -133,7 +133,26 @@ def _summarize_steps(rows: list[dict[str, Any]]) -> dict[str, Any]:
             context_related = True
         category = category or _error_category(status, text)
     model_seconds = [float(r.get("model_elapsed_s") or 0.0) for r in model_rows]
+    rt_rows = [r["run_tests"] for r in rows if r.get("action") == "run_tests" and isinstance(r.get("run_tests"), dict)]
+    rt_ran = [r for r in rt_rows if r.get("outcome") == "ran"]
+    last = rt_ran[-1] if rt_ran else {}
     return {
+        "provider_retries": sum(1 for r in rows if r.get("action") == "model_retry"),
+        "run_tests_calls": len(rt_rows),
+        "run_tests_ran": len(rt_ran),
+        "run_tests_refused": sum(1 for r in rt_rows if str(r.get("outcome", "")).startswith("refused")),
+        "run_tests_unavailable": sum(1 for r in rt_rows if r.get("outcome") not in ("ran",)
+                                     and not str(r.get("outcome", "")).startswith("refused")),
+        "run_tests_timeouts": sum(1 for r in rt_rows if r.get("timed_out")),
+        "run_tests_last_passed": last.get("passed"), "run_tests_last_failed": last.get("failed"),
+        "run_tests_last_errors": last.get("errors"),
+        "run_tests_first_passed": rt_ran[0].get("passed") if rt_ran else None,
+        "run_tests_first_failed": rt_ran[0].get("failed") if rt_ran else None,
+        "run_tests_output_chars": sum(int(r.get("output_chars") or 0) for r in rt_rows),
+        "run_tests_returned_chars": sum(int(r.get("returned_chars") or 0) for r in rt_rows),
+        "run_tests_elapsed_s": round(sum(float(r.get("elapsed_s") or 0.0) for r in rt_rows), 3),
+        "run_tests_residue_hits": sum(int(r.get("residue_hits") or 0) for r in rt_rows),
+        "run_tests_cleanup_bad": sum(1 for r in rt_rows if r.get("cleanup_ok") is False),
         "steps": len(rows),
         "last_action": _ident(rows[-1].get("action")) if rows else None,
         "model_calls": len(model_rows),
@@ -316,6 +335,7 @@ def extract_evidence(jobs_dir: Path, harbor_exit_code: int) -> dict[str, Any]:
         "unexpected_verifier_files": [], "verifier_purge": None, "verifier_purge_file": None,
         "pre_verifier_kill": None, "verifier_summary_lines": 0, "reward_file_nonfinite": False,
         "verifier_dir_dev": None, "verifier_dir_ino": None, "verifier_dir_realpath": None,
+        "run_tests_meta": None, "provider_retries_meta": None, "arm": None,
     }
     job_roots = [p for p in jobs_dir.iterdir() if p.is_dir()] if jobs_dir.is_dir() else []
     trial_files: list[Path] = []
@@ -356,6 +376,9 @@ def extract_evidence(jobs_dir: Path, harbor_exit_code: int) -> dict[str, Any]:
             purge_md, kill_md = meta.get("aas_verifier_purge"), meta.get("aas_pre_verifier_kill")
             evidence["verifier_purge"] = purge_md if isinstance(purge_md, dict) else None
             evidence["pre_verifier_kill"] = kill_md if isinstance(kill_md, dict) else None
+            rt_md, retry_md = meta.get("aas_run_tests"), meta.get("aas_provider_retries")
+            evidence["run_tests_meta"] = rt_md if isinstance(rt_md, dict) else None
+            evidence["provider_retries_meta"] = retry_md if isinstance(retry_md, int) else None
         if isinstance(agent_result, dict):
             evidence["agent_tokens_reported"] = sum(
                 v for v in (agent_result.get("n_input_tokens"), agent_result.get("n_output_tokens"))
@@ -463,6 +486,29 @@ def classify(ev: dict[str, Any], server_alive: bool | None = None) -> dict[str, 
             return out("UNSCORED_PROTOCOL", 1,
                        f"pre-verifier kill status {kill.get('status')} remaining {kill.get('remaining')}", review=True,
                        anomaly=reason)
+        # Pilot 2: the run_tests tool leaves no copy of the tests behind (agent verified deletion and scanned for residue).
+        # Metadata in result.json is authoritative; the step log in /logs/agent is agent-writable and only descriptive.
+        rt_meta, arm = ev.get("run_tests_meta"), ev.get("arm")
+        if arm in ("S0", "S0r") and (rt_meta is not None or ev.get("run_tests_calls")):
+            return out("UNSCORED_PROTOCOL", 1, f"run_tests activity recorded in the {arm} arm", review=True,
+                       anomaly="run_tests_in_s0_arm")
+        if arm == "S1":
+            if not isinstance(rt_meta, dict):
+                return out("UNSCORED_PROTOCOL", 1, "no run_tests record in the trial result metadata", review=True,
+                           anomaly="run_tests_record_missing")
+            if rt_meta.get("scan_incomplete") != 0:  # budget hit, scan not run, or unreadable candidate-sized file
+                return out("UNSCORED_PROTOCOL", 1,
+                           f"run_tests residue scan incomplete in {rt_meta.get('scan_incomplete')} call(s)", review=True,
+                           anomaly="run_tests_scan_incomplete")
+            if rt_meta.get("cleanup_failed") != 0 or rt_meta.get("residue_hits") != 0:
+                return out("UNSCORED_PROTOCOL", 1,
+                           f"run_tests cleanup not verified: cleanup_failed={rt_meta.get('cleanup_failed')} "
+                           f"residue_hits={rt_meta.get('residue_hits')}", review=True,
+                           anomaly="run_tests_cleanup_not_verified")
+        if arm == "S1" and rt_meta.get("unstaged_unexpected"):
+            anomaly = (anomaly + "+" if anomaly else "") + "run_tests_staged_set_differs_from_verifier"
+        if arm == "S1" and rt_meta.get("calls") and not rt_meta.get("ran"):
+            anomaly = (anomaly + "+" if anomaly else "") + "run_tests_tool_never_ran"  # dead tool: S1 acted like S0
         if purge.get("count"):
             anomaly = (anomaly + "+" if anomaly else "") + "verifier_dir_not_empty_at_purge"
         if ev.get("workspace_flagged"):
@@ -514,6 +560,14 @@ def classify(ev: dict[str, Any], server_alive: bool | None = None) -> dict[str, 
     return out("UNSCORED_PROTOCOL", 6, f"default: no reward, exception={exc}, last_action={ev.get('last_action')}")
 
 
+RUN_TESTS_ROW_KEYS = (
+    "run_tests_calls", "run_tests_ran", "run_tests_refused", "run_tests_unavailable", "run_tests_timeouts",
+    "run_tests_first_passed", "run_tests_first_failed", "run_tests_last_passed", "run_tests_last_failed",
+    "run_tests_last_errors", "run_tests_output_chars", "run_tests_returned_chars", "run_tests_elapsed_s",
+    "run_tests_residue_hits", "run_tests_cleanup_bad",
+)
+
+
 def sanitized_row(
     task_id: str, draw_index: int, ev: dict[str, Any], verdict: dict[str, Any], *, trials: int,
     attempt_index: int, measured_wall_s: float, extra: dict[str, Any] | None = None,
@@ -538,6 +592,9 @@ def sanitized_row(
         "unexpected_verifier_files": ev.get("unexpected_verifier_files", []),
         "verifier_purge": ev.get("verifier_purge"), "pre_verifier_kill": ev.get("pre_verifier_kill"),
         "verifier_summary_lines": ev.get("verifier_summary_lines"),
+        "provider_retries": ev.get("provider_retries", 0),
+        "run_tests": {k: ev.get(k) for k in RUN_TESTS_ROW_KEYS},
+        "run_tests_meta": ev.get("run_tests_meta"),
     }
     row.update(extra or {})
     return row
@@ -674,13 +731,19 @@ def _has_attempts(out_dir: Path, task_id: str) -> bool:
     return any(json.loads(line).get("task_id") == task_id for line in path.read_text(encoding="utf-8").splitlines() if line)
 
 
-def ensure_pristine(task_path: Path, out_dir: Path, task_id: str) -> Path:
-    """Snapshot the generated workspace before the task's first attempt; refuse if it may be dirty."""
-    snap = out_dir / "pristine" / task_id
+def ensure_pristine(task_path: Path, out_dir: Path, task_id: str, *, snapshot_root: Path | None = None,
+                    attempts_dirs: Sequence[Path] | None = None) -> Path:
+    """Snapshot the generated workspace before the task's first attempt; refuse if it may be dirty.
+
+    Pilot 2 runs both arms on the SAME task directory, so the snapshot root is shared by the arms and the
+    "may be dirty" test looks at the attempts of every arm: a snapshot taken after the first arm has run would
+    capture that arm's solution and the second arm would start from it.
+    """
+    snap = (snapshot_root if snapshot_root is not None else out_dir / "pristine") / task_id
     if snap.is_dir():
         return snap
     workspace = _workspace(task_path)
-    if _has_attempts(out_dir, task_id) or not workspace.is_dir():
+    if any(_has_attempts(d, task_id) for d in (attempts_dirs if attempts_dirs is not None else [out_dir]))             or not workspace.is_dir():
         raise PristineUnavailable(task_id)
     shutil.copytree(workspace, snap)
     return snap
@@ -790,6 +853,8 @@ def run_chunk(
     system_prompt_sha256: str | None = None,
     label: str | None = None,
     row_extra: dict[str, Any] | None = None,
+    snapshot_root: Path | None = None,
+    attempts_dirs: Sequence[Path] | None = None,
 ) -> dict[str, Any]:
     """Run tasks at ``indices`` of ``draw['sample']`` in sorted order; see module docstring.
 
@@ -802,7 +867,7 @@ def run_chunk(
     with session:
         return _run_chunk(
             draw, indices, taskroot, out_dir, harbor_runner, server_alive, clock, preflight,
-            system_prompt_sha256, label, row_extra or {},
+            system_prompt_sha256, label, row_extra or {}, snapshot_root, attempts_dirs,
         )
 
 
@@ -810,6 +875,7 @@ def _run_chunk(
     draw: dict[str, Any], indices: Sequence[int], taskroot: Path, out_dir: Path, harbor_runner: HarborRunner,
     server_alive: Callable[[], bool | None], clock: Callable[[], float], preflight: Preflight | None,
     system_prompt_sha256: str | None, label: str | None, row_extra: dict[str, Any],
+    snapshot_root: Path | None = None, attempts_dirs: Sequence[Path] | None = None,
 ) -> dict[str, Any]:
     sample: list[str] = draw["sample"]
     ordered = sorted(indices)
@@ -838,7 +904,8 @@ def _run_chunk(
             continue
         task_path = taskroot / f"polyglot_python_{task_id}"
         try:
-            snapshot = ensure_pristine(task_path, out_dir, task_id)
+            snapshot = ensure_pristine(task_path, out_dir, task_id, snapshot_root=snapshot_root,
+                                       attempts_dirs=attempts_dirs)
         except PristineUnavailable:
             stop_reason = "pristine_workspace_unavailable"
             break
@@ -864,6 +931,7 @@ def _run_chunk(
                 ev.update(workspace_changes(snapshot, _workspace(task_path)))
             except Exception:  # noqa: BLE001 - detection must never abort the chunk; an error is itself flagged
                 ev.update({"workspace_changes": {"count": None, "files": []}, "workspace_flagged": ["<diff_error>"]})
+            ev["arm"] = (row_extra or {}).get("arm")
             verdict = classify(ev, server_alive())
             row = sanitized_row(task_id, index, ev, verdict, trials=trials, attempt_index=attempt,
                                 measured_wall_s=measured, extra=extra)
@@ -903,6 +971,89 @@ def _run_chunk(
     return summary
 
 
+# ------------------------------------------------------------------ pilot 2: two arms, same tasks
+ARMS = ("S0", "S1")
+# S0r = the S0 strategy again (same hashes) with another model seed root, run as a separate pass: the noise reference.
+EDIT_ORIGINS = {"S0": None, "S0r": None, "S1": "hand_written"}  # S1 is a researcher-written edit, NOT an agent proposal
+MAX_PAIRED_BLOCK_TASKS = 1  # 2 trials (+1 harness retry) per job: see protocol section 7 for the time bound
+MAX_REPLICATE_CHUNK_TASKS = 3  # S0r only: 3 trials (+1 retry) per job
+
+
+def arm_order(index: int) -> tuple[str, str]:
+    """Per-task alternation: even draw index runs S0 first, odd runs S1 first (balanced order, adjacent in time)."""
+    return ("S0", "S1") if index % 2 == 0 else ("S1", "S0")
+
+
+def expected_arm_strategy_json(arm: str) -> str:
+    """The arm's strategy exactly as the typed objects produce it (S1 comes from ``apply_edits``, not a JSON edit)."""
+    from strategy_schema.defaults import s0, s1_run_tests
+
+    return {"S0": s0, "S0r": s0, "S1": s1_run_tests}[arm]().to_json() + "\n"
+
+
+def check_arm_strategy(arm: str, strategy_path: Path, expected_sha256: str) -> str:
+    """Pin the strategy file by hash AND by regenerating it from the typed objects; returns its sha256."""
+    expected = _require_hex64(f"expected {arm} strategy sha256", expected_sha256)
+    actual = sha256_file(strategy_path)
+    if actual != expected:
+        raise SystemExit(f"{arm} strategy file sha256 differs from the pinned value")
+    if strategy_path.read_text(encoding="utf-8") != expected_arm_strategy_json(arm):
+        raise SystemExit(f"{arm} strategy file is not what the typed strategy objects produce")
+    return actual
+
+
+def arm_fingerprint(base: dict[str, Any], arm: str, strategy_sha256: str, prompt_sha256: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    """Results-dir fingerprint of one arm: arm, strategy hash, prompt hash and the arm's tool/retry parameters."""
+    return {**base, "pilot": 2, "arm": arm, "strategy_sha256": strategy_sha256, "system_prompt_sha256": prompt_sha256,
+            "provider_retry_max": cfg.get("provider_retry_max"), "run_tests": cfg.get("run_tests")}
+
+
+def run_paired_block(
+    draw: dict[str, Any], indices: Sequence[int], *, taskroot: Path, out_root: Path, arms: dict[str, dict[str, Any]],
+    server_alive: Callable[[], bool | None] = lambda: None, clock: Callable[[], float] = time.monotonic,
+    label: str | None = None,
+) -> dict[str, Any]:
+    """Run each task of ``indices`` under both arms, adjacent in time, arm order alternating by draw index.
+
+    ``arms[arm]`` holds ``runner`` (Harbor callable), ``fingerprint``, ``preflight``, ``system_prompt_sha256`` and
+    ``row_extra``. Each arm has its OWN results directory ``out_root/<arm>`` (own meta.json, lock, final rows,
+    attempts, pristine snapshots), so rows can never mix. Every (task, arm) is an ordinary ``run_chunk`` call with
+    the pilot-1 classification, retry-on-harness, stop rules and integrity checks. The block stops at the first
+    stop reason (tripwire, infrastructure streak, preflight, pristine) of either arm; a stopped block is resumable
+    because finished (task, arm) rows are skipped.
+    """
+    ordered = sorted(indices)
+    summaries: dict[str, dict[str, Any]] = {}
+    stop_reason: str | None = None
+    order: dict[str, list[str]] = {}
+    for index in ordered:
+        order[str(index)] = list(arm_order(index))
+        for arm in arm_order(index):
+            setup = arms[arm]
+            summary = run_chunk(
+                draw, [index], taskroot=taskroot, out_dir=out_root / arm, harbor_runner=setup["runner"],
+                server_alive=server_alive, clock=clock, fingerprint=setup["fingerprint"],
+                preflight=setup.get("preflight"), system_prompt_sha256=setup["system_prompt_sha256"],
+                label=f"{arm}-{index:03d}", row_extra=setup["row_extra"],
+                snapshot_root=out_root / "pristine", attempts_dirs=[out_root / a for a in ARMS],
+            )
+            summaries[f"{arm}-{index:03d}"] = {"complete": summary["complete"], "stop_reason": summary["stop_reason"],
+                                              "classes": [r["class"] for r in summary["rows"]]}
+            if summary["stop_reason"] or not summary["complete"]:
+                stop_reason = summary["stop_reason"] or "incomplete"
+                break
+        if stop_reason:
+            break
+    complete = stop_reason is None and all(s["complete"] for s in summaries.values()) and len(summaries) == 2 * len(ordered)
+    block = {"complete": complete, "stop_reason": stop_reason, "indices": ordered, "arm_order": order,
+             "per_task_arm": summaries}
+    out_dir = out_root / "block-summaries"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    name = f"block-{label}.json" if label else f"block-{ordered[0]:03d}-{ordered[-1]:03d}.json"
+    (out_dir / name).write_text(json.dumps(block, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return block
+
+
 # ------------------------------------------------------------ real Harbor invocation
 def build_harbor_config(*, task_id: str, attempt_index: int, task_path: Path, jobs_dir: Path,
                         cfg: dict[str, Any]) -> str:
@@ -919,6 +1070,16 @@ def build_harbor_config(*, task_id: str, attempt_index: int, task_path: Path, jo
         "AAS_CONTEXT_LIMIT": str(cfg["context_limit"]),
         "AAS_CONTEXT_MARGIN": str(cfg.get("context_margin", 1024)),
     }
+    if cfg.get("provider_retry_max") is not None:
+        env_lines["AAS_PROVIDER_RETRY_MAX"] = str(cfg["provider_retry_max"])
+    if cfg.get("run_tests"):  # S1 only; the source is this task's host-side tests dir (never mounted into the agent)
+        rt = cfg["run_tests"]
+        env_lines.update({
+            "AAS_RUN_TESTS_SOURCE": str(task_path / "tests"),
+            "AAS_RUN_TESTS_MAX_CALLS": str(rt["max_calls"]),
+            "AAS_RUN_TESTS_TAIL_CHARS": str(rt["tail_chars"]),
+            "AAS_RUN_TESTS_TIMEOUT_S": str(rt["timeout_s"]),
+        })
     env_lines.update({str(k): str(v) for k, v in (cfg.get("agent_extra_env") or {}).items()})
     workspace = task_path / "environment" / "workspace"
     lines = [
@@ -1057,8 +1218,45 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--cache-dir", required=True)
     run.add_argument("--wheelhouse", required=True)
     run.add_argument("--runtime-deps", required=True)
+    run2 = sub.add_parser("run2", help="pilot 2: both arms (S0, S1) per task, alternating order, separate dirs")
+    run2.add_argument("--draw", type=Path, required=True)
+    run2.add_argument("--expected-draw-sha256", required=True)
+    run2.add_argument("--expected-pool-sha256", required=True)
+    run2.add_argument("--manifest", type=Path, required=True)
+    run2.add_argument("--expected-harbor-commit", required=True)
+    run2.add_argument("--replicate", action="store_true",
+                      help="S0r pass: S0 only, other seed root, own results dir <out>/S0r, no pairing")
+    for arm in ("s0", "s1"):
+        run2.add_argument(f"--strategy-{arm}", type=Path, required=True)
+        run2.add_argument(f"--expected-strategy-sha256-{arm}", required=True)
+        run2.add_argument(f"--expected-system-prompt-sha256-{arm}", required=True)
+    run2.add_argument("--indices", help="e.g. 0-1 (not with --lifecycle)")
+    run2.add_argument("--lifecycle", action="store_true",
+                      help="run only the draw's lifecycle task under both arms; --out must be a separate directory")
+    run2.add_argument("--taskroot", type=Path, required=True)
+    run2.add_argument("--out", type=Path, required=True, help="root; arms use <out>/S0 and <out>/S1")
+    run2.add_argument("--port", type=int, required=True)
+    run2.add_argument("--server-pid", type=int)
+    run2.add_argument("--run-id", required=True)
+    run2.add_argument("--provenance-tag", default="gpt-oss-20b-aider-pilot2")
+    run2.add_argument("--source-commit", required=True)
+    run2.add_argument("--seed-root")
+    run2.add_argument("--max-output-tokens")
+    run2.add_argument("--context-limit")
+    run2.add_argument("--context-margin", default="1024")
+    run2.add_argument("--model-name", required=True)
+    run2.add_argument("--cache-dir", required=True)
+    run2.add_argument("--wheelhouse", required=True)
+    run2.add_argument("--runtime-deps", required=True)
+    run2.add_argument("--agent-import-path", help="lifecycle only: replace the agent (model-free scripted run_tests probe)")
+    run2.add_argument("--provider-retry-max")
+    run2.add_argument("--run-tests-max-calls")
+    run2.add_argument("--run-tests-tail-chars")
+    run2.add_argument("--run-tests-timeout-s")
     args = parser.parse_args(argv)
 
+    if args.command == "run2":
+        return _main_run2(args)
     if args.command == "generate":
         draw = load_draw(args.draw, expected_draw_sha256=args.expected_draw_sha256,
                          expected_pool_sha256=args.expected_pool_sha256)
@@ -1109,6 +1307,98 @@ def main(argv: list[str] | None = None) -> int:
     if summary["stop_reason"]:
         return 3
     return 0 if summary["complete"] else 4
+
+
+def _main_run2(args: argparse.Namespace) -> int:
+    if args.agent_import_path and not args.lifecycle:
+        raise SystemExit("refused: --agent-import-path is for lifecycle runs only, never for scored blocks")
+    draw = load_draw(args.draw, expected_draw_sha256=args.expected_draw_sha256,
+                     expected_pool_sha256=args.expected_pool_sha256)
+    check_manifest(args.manifest, draw, args.expected_harbor_commit)
+    _refuse_placeholders({"seed-root": args.seed_root, "max-output-tokens": args.max_output_tokens,
+                          "context-limit": args.context_limit, "source-commit": args.source_commit,
+                          "provider-retry-max": args.provider_retry_max, "run-tests-max-calls": args.run_tests_max_calls,
+                          "run-tests-tail-chars": args.run_tests_tail_chars,
+                          "run-tests-timeout-s": args.run_tests_timeout_s})
+    if args.lifecycle == (args.indices is not None):
+        raise SystemExit("refused: give --indices for a scored block, or --lifecycle (not both)")
+    paths = {"S0": args.strategy_s0, "S1": args.strategy_s1}
+    pins = {"S0": args.expected_strategy_sha256_s0, "S1": args.expected_strategy_sha256_s1}
+    prompts = {"S0": args.expected_system_prompt_sha256_s0, "S1": args.expected_system_prompt_sha256_s1}
+    if args.strategy_s0 == args.strategy_s1:
+        raise SystemExit("refused: S0 and S1 need different strategy files")
+    base_cfg = {
+        "port": args.port, "run_id": args.run_id, "provenance_tag": args.provenance_tag,
+        "seed_root": int(args.seed_root), "max_output_tokens": int(args.max_output_tokens),
+        "context_limit": int(args.context_limit), "context_margin": int(args.context_margin),
+        "model_name": args.model_name, "cache_dir": args.cache_dir, "wheelhouse": args.wheelhouse,
+        "runtime_deps": args.runtime_deps, "provider_retry_max": int(args.provider_retry_max),
+    }
+    if args.agent_import_path:
+        base_cfg["agent_import_path"] = args.agent_import_path
+    run_tests_cfg = {"max_calls": int(args.run_tests_max_calls), "tail_chars": int(args.run_tests_tail_chars),
+                     "timeout_s": int(args.run_tests_timeout_s)}
+    base_fp = {
+        "mode": "lifecycle" if args.lifecycle else "scored", "draw_sha256": draw["_file_sha256"],
+        "pool_sha256": draw["pool_sha256"], "max_output_tokens": base_cfg["max_output_tokens"],
+        "seed_root": base_cfg["seed_root"], "source_commit": args.source_commit,
+        "context_limit": base_cfg["context_limit"], "context_margin": base_cfg["context_margin"],
+        "model_name": args.model_name, "agent_import_path": args.agent_import_path,
+    }
+    if args.lifecycle:
+        run_draw, indices, label = {"sample": [draw["lifecycle_task"]]}, [0], "lifecycle"
+    else:
+        run_draw, indices, label = draw, parse_indices(args.indices, len(draw["sample"])), None
+    arms: dict[str, dict[str, Any]] = {}
+
+    def setup_arm(arm: str, source: str) -> None:
+        strategy_sha = check_arm_strategy(arm, paths[source], pins[source])
+        prompt = compute_system_prompt_sha256(paths[source])
+        if prompt != _require_hex64(f"expected {arm} system-prompt sha256", prompts[source]):
+            raise SystemExit(f"{arm} rendered system prompt hash differs from the expected value")
+        cfg = {**base_cfg, "strategy_path": str(paths[source]), "run_tests": run_tests_cfg if arm == "S1" else None}
+        out_dir = args.out / arm
+        harbor = HarborCliRunner(cfg, out_dir)
+        extra = {"arm": arm, "strategy_sha256": strategy_sha, "edit_origin": EDIT_ORIGINS[arm], "pilot": 2}
+        if args.lifecycle:
+            extra["lifecycle"] = True
+        if args.agent_import_path:
+            extra["agent_import_path"] = args.agent_import_path
+        arms[arm] = {
+            "runner": harbor, "fingerprint": arm_fingerprint(base_fp, arm, strategy_sha, prompt, cfg),
+            "preflight": make_static_preflight(harbor, cfg, out_dir), "system_prompt_sha256": prompt, "row_extra": extra,
+        }
+
+    if args.replicate:
+        if args.lifecycle:
+            raise SystemExit("refused: the S0r replicate pass is a scored pass, not a lifecycle run")
+        if len(indices) > MAX_REPLICATE_CHUNK_TASKS:
+            raise SystemExit(f"refused: at most {MAX_REPLICATE_CHUNK_TASKS} tasks per S0r chunk (time bound)")
+        setup_arm("S0r", "S0")
+        a = arms["S0r"]
+        summary = run_chunk(
+            run_draw, indices, taskroot=args.taskroot, out_dir=args.out / "S0r", harbor_runner=a["runner"],
+            server_alive=pid_alive_checker(args.server_pid), fingerprint=a["fingerprint"], preflight=a["preflight"],
+            system_prompt_sha256=a["system_prompt_sha256"], label=f"S0r-{indices[0]:03d}-{indices[-1]:03d}",
+            row_extra=a["row_extra"])
+        print(json.dumps({k: summary[k] for k in ("complete", "stop_reason", "indices")}, sort_keys=True))
+        if summary["stop_reason"] == "tripwire_namespace_or_mount":
+            return 2
+        if summary["stop_reason"]:
+            return 3
+        return 0 if summary["complete"] else 4
+    if len(indices) > MAX_PAIRED_BLOCK_TASKS:
+        raise SystemExit(f"refused: at most {MAX_PAIRED_BLOCK_TASKS} task per paired block (time bound)")
+    for arm in ARMS:
+        setup_arm(arm, arm)
+    block = run_paired_block(run_draw, indices, taskroot=args.taskroot, out_root=args.out, arms=arms,
+                             server_alive=pid_alive_checker(args.server_pid), label=label)
+    print(json.dumps({k: block[k] for k in ("complete", "stop_reason", "indices", "arm_order")}, sort_keys=True))
+    if block["stop_reason"] == "tripwire_namespace_or_mount":
+        return 2
+    if block["stop_reason"] and block["stop_reason"] != "incomplete":
+        return 3
+    return 0 if block["complete"] else 4
 
 
 if __name__ == "__main__":

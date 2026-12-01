@@ -7,11 +7,13 @@ model has been run on the adaptation and selection splits.
 
 from __future__ import annotations
 
+from strategy_schema.edits import apply_edits
 from strategy_schema.model import (
     Budget,
     Check,
     CheckpointPolicy,
     ContextMode,
+    Edit,
     Exploration,
     Memory,
     OnRepeatedFailure,
@@ -74,3 +76,20 @@ def s0(strategy_id: str = "s0") -> Strategy:
         ),
         budget=Budget(max_steps=60, max_tokens=64_000, max_wall_s=1200),
     )
+
+
+def s1_run_tests(parent: Strategy | None = None) -> Strategy:
+    """Pilot 2's S1: S0 plus ONE hand-written edit to ``verification`` (the agent may call a run_tests tool).
+
+    Built by the real edit-application code (``apply_edits``), so the changelog, ``parent_version`` and the
+    strategy hash come out of the same path a proposed edit would take. The edit is written by the researcher,
+    NOT proposed by the agent from failures: ``diagnosis_ids`` is empty and the rationale says so.
+    """
+    edit = Edit(
+        op="add",
+        path="/verification/checks/-",
+        value=Check.RUN_TESTS_TOOL.value,
+        rationale="Hand-written pilot-2 edit (not agent-proposed): expose a run_tests tool that returns test output.",
+        diagnosis_ids=[],
+    )
+    return apply_edits(parent if parent is not None else s0(), [edit], version=1)
