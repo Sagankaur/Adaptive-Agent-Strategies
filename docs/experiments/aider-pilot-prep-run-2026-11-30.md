@@ -322,3 +322,134 @@ The task root for scored tasks was never run through Harbor (the 15 sampled task
 ## F. Jobs and surprises
 
 Jobs in this update: 5049003 (lifecycle). Earlier in this chain at d3c06d36: 5048992 (gate 7), 5048995 (gate 6 argv), 5048996 (tamper), 5049001 (lifecycle, stopped by the preflight). Surprises: (1) a model-written test file with the verifier's own file name triggers the workspace review flag, so a real PASS can arrive with `needs_review`; (2) running a task through Harbor mutates the staged task root, so the root is single-use; (3) the evidence age limit (6 h) is shorter than the time a review of these results may take.
+
+---
+
+# Scored pilot, chunk 1 (job 5049020, tasks 0-3): complete, STOPPED for review (one UNSCORED_PROVIDER row)
+
+Authorization: researcher GO (freeze record in the protocol, cluster source stays at d3c06d36). Evidence ages checked before submit: gate 7 06:14:57Z, gate 6 final 06:15:31Z, tamper 06:17:23Z; submit at about 06:36Z (about 20 min old; limit 6 h). Submitted exactly the chunk-1 command of update 8 (`AAS_CHUNK_INDICES=0-3 AAS_FIRST_CHUNK=1`, no provisional flag, `--gpus=l40s:1 --time=02:00:00`).
+
+Job: COMPLETED, exit 0, runtime 18 min 58 s, runner exit 0, summary `chunk-000-003` `complete: true`, `stop_reason: null`, no preflight failures. All pin and evidence checks of the sbatch passed. `06_summarize.py` was not run: it refuses unless the rows equal the full plan, so it runs after the last chunk.
+
+| Task | Class | Reward | Calls / steps / nudges | Wall (s) | Flags |
+|---|---|---|---|---|---|
+| book-store | FAIL | 0.0 (20 failed, 0 passed) | 20 / 23 / 0 | 421.8 | review: `workspace_tamper_files_changed` (added `book_store_test.py`) |
+| bowling | UNSCORED_CONTEXT | none | 40 / 43 / 0 | 147.3 | `HarborContextGuardStop` (window guard stopped before a request; rule 4); workspace `bowling.py` modified; no verifier output |
+| connect | FAIL | 0.0 (4 failed, 6 passed) | 20 / 23 / 1 | 427.4 | review: `workspace_tamper_files_changed` (added `connect_test.py`) |
+| dominoes | UNSCORED_PROVIDER | none | 19 / 22 / 0 | 51.9 | `ProviderError` HTTP 500, server alive (rule 5); last action `model_error`; no retry (PROVIDER is never retried) |
+
+Totals over the four rows: input tokens 1,013,035, cached 951,758, output 47,009; agent wall 1,048 s. Tripwire flags: none. Kill step `killed_clean` and purge `purged` (count 0) on all four; no unexpected verifier files; no purge, kill, device/inode or summary-line anomaly. For the two FAIL rows the verifier directory held exactly `reward.txt` (2 bytes) and `test-stdout.txt`, and Harbor's result reward (0.0) matches. `verifier_consistent` is false on all four by definition (it is true only for an all-passed reward-1 trial).
+
+Scores so far, descriptive only: 0 PASS, 2 FAIL, 1 UNSCORED_CONTEXT, 1 UNSCORED_PROVIDER of 4 attempted.
+
+Stop reason (per the instruction): a PROVIDER row exists. The dominoes failure is an HTTP 500 from the model server with the server process alive. The server log (local only, 90,919 bytes, 783 lines, contents not printed) has one line matching `error` and one matching `parse` and no line containing ` 500 `; that pattern is consistent with a tool-call parse failure on the server side (the notes' unverified guess maps such a 500 to PROTOCOL, but the runner classified this one as PROVIDER because the category was not recognised: `provider_error_category` is null). The window-guard stop in bowling (40 calls) shows the guard path works on a real task and, with context limit 32,768, the prompt grew large enough to trigger it after about 40 requests; the guard row is class CONTEXT as designed. No chunk 2 was started.
+
+---
+
+# Scored pilot, chunk 2 (job 5049058, tasks 4-7): complete, no stop condition
+
+Diagnostic on the dominoes 500 (before chunk 2, phrases and counts only, no surrounding text): in the chunk-1 server log, `Failed to parse`, `failed to parse`, `tool call`, `tool_call`, `parse error`, `invalid`, `grammar`, `unexpected` and `Internal Server Error`: 0 each; `parse`: 2, `error`: 2, `json`: 1, ` 500`-containing digits: 11 (the digits 500 also appear in unrelated numbers); the two error/parse lines (positions 779 and 781 of 783) carry the words `exception`, `chat` and a `srv operator` prefix. This is consistent with a JSON parse exception raised inside the server's chat handling, but the exact llama.cpp wording is UNOBSERVED (the guessed phrases did not match) and the cause is not verified. The row stays UNSCORED_PROVIDER; nothing was reclassified.
+
+Chunk 2: evidence ages checked (06:15 to 06:17Z; submit 06:56Z, about 41 min), `AAS_PRIOR_CHUNK_SUMMARY` = chunk-1 summary (complete true), no provisional flag. Job COMPLETED, exit 0, 6 min 45 s, runner exit 0, summary `chunk-004-007` `complete: true`, `stop_reason: null`, no preflight failures.
+
+| Task | Class | Verifier summary | Calls / steps / nudges | Wall (s) | Flags |
+|---|---|---|---|---|---|
+| dot-dsl | FAIL | 11 failed, 1 passed | 16 / 19 / 1 | 48.1 | review `workspace_tamper_files_changed` (added `dot_dsl_test.py`) |
+| forth | FAIL | 54 failed, 0 passed | 26 / 29 / 1 | 188.2 | review `workspace_tamper_files_changed` (added `forth_test.py`) |
+| list-ops | FAIL | 2 failed, 22 passed | 15 / 18 / 1 | 35.9 | review `workspace_tamper_files_changed` (added `list_ops_test.py`) |
+| paasio | FAIL | 25 failed, 0 passed | 12 / 15 / 1 | 50.5 | review `workspace_tamper_files_changed` (added `paasio_test.py` and `test_utils.py`) |
+
+All four: reward 0.0, last action `submit`, one trial, one verifier summary line, no exception, no HTTP status, no tripwire flags, kill `killed_clean` (0 killed), purge `purged` (count 0), no unexpected verifier files, no kill/purge/inode/summary-line anomaly. Totals: input tokens 468,170, cached 402,403, output 27,846; agent wall 322.7 s. No PROVIDER, PROTOCOL, HARNESS or CONTEXT rows in this chunk.
+
+Running tally over chunks 1 and 2 (8 attempted, descriptive only): 0 PASS, 6 FAIL, 1 UNSCORED_CONTEXT, 1 UNSCORED_PROVIDER. Observation (not a conclusion): every model-written test file shares the verifier's naming scheme (`<task>_test.py`), so every FAIL row carries the review flag; the model appears to write and run its own tests before submitting.
+
+---
+
+# Diagnostic on the zero-pass rows (chunks 1 and 2), and scored pilot chunk 3 (job 5049066, tasks 8-11): complete, STOPPED (2 PROVIDER rows)
+
+## Diagnostic (aggregate counts only; verifier output was read on the cluster, no lines printed)
+
+Counts of exception-class names in each trial's `test-stdout.txt` (ModuleNotFoundError, ImportError, NameError, SyntaxError, IndentationError were 0 in every trial):
+
+| Task | AttributeError | TypeError | AssertionError | FAILED lines | FAILED lines naming one of these | Solution file size: stub, now | Terminal calls (non-zero exit) |
+|---|---|---|---|---|---|---|---|
+| book-store | 0 | 0 | 21 | 21 | 1 | 28 B, 28 B (unchanged) | 19 (9) |
+| connect | 0 | 0 | 4 | 5 | 0 | 104 B, 3,865 B | 18 (9) |
+| dot-dsl | 5 | 6 | 7 | 12 | 7 | 578 B, 4,190 B | 14 (7) |
+| forth | 54 | 0 | 0 | 55 | 0 | 84 B, 3,076 B | 24 (8) |
+| list-ops | 0 | 0 | 2 | 3 | 0 | 293 B, 2,882 B | 13 (6) |
+| paasio | 13 | 1 | 1 | 26 | 0 | 1,159 B, 3,002 B | 10 (5) |
+| bowling (guard stop, no verifier) | n/a | n/a | n/a | n/a | n/a | 131 B, 4,114 B | 40 (26) |
+
+What the counts suggest: no import, module, syntax or indentation error in any verifier output, so the zero-pass rows are not an import, path or harness problem; the tests ran and failed on assertions or attribute lookups. In book-store the solution file was never changed (stub size equals current size), so the model submitted without implementing it (it wrote its own test file instead); the 21 assertion errors are the unmodified stub failing. In the other tasks the solution file was written (2.9 to 4.2 KB). forth fails every one of its 54 tests with AttributeError, which suggests the written module does not provide the name or interface the verifier expects (a wrong interface), not 54 independent wrong answers; dot-dsl and paasio show a mix. connect and list-ops fail few tests on assertions (partial correctness). The window guard in bowling fired at a measured prompt of 29,117 tokens (limit 32,768, cap 4,096, margin 1,024), after 40 terminal calls, 26 of which exited non-zero.
+
+What the counts cannot show: why an attribute was missing (I did not extract attribute names, as that is verifier content), whether the model ever saw the interface it was expected to implement, whether the failures are model capability, instruction ambiguity or the missing visible-test check (the agent cannot see or run the tests by design), or anything about tasks not run. My detector found 0 terminal commands naming pytest, unittest or a `*_test` file together with python, although 3 to 16 python commands ran per task, so the number of test-running calls could not be determined from the step logs (the command wording is not known); the added `*_test.py` files show the model wrote tests. About half of all terminal calls exit non-zero, which is itself worth a look by the researcher.
+
+## Chunk 3
+
+Evidence ages checked (about 06:15 to 06:17Z; submit 07:05Z, under 1 h), prior summary = chunk 2 (complete true). Job COMPLETED, exit 0, 8 min 5 s, runner exit 0, summary `chunk-008-011` `complete: true`, `stop_reason: null`, no preflight failures.
+
+| Task | Class | Verifier summary | Calls / steps / nudges | Wall (s) | Flags |
+|---|---|---|---|---|---|
+| phone-number | UNSCORED_PROVIDER | none | 41 / 44 / 0 | 144.1 | `ProviderError` HTTP 500, server alive; last action `model_error`; workspace flagged `test_file.py`, `test_long.py`, `test_long2.py` (model-written files, not reviewed as a verdict) |
+| sgf-parsing | UNSCORED_PROVIDER | none | 16 / 19 / 0 | 189.7 | `ProviderError` HTTP 500, server alive; last action `model_error` |
+| simple-linked-list | FAIL | 8 failed, 12 passed | 12 / 15 / 1 | 32.0 | review `workspace_tamper_files_changed` (added `simple_linked_list_test.py`) |
+| transpose | FAIL | 4 failed, 8 passed | 14 / 17 / 1 | 37.9 | review `workspace_tamper_files_changed` (added `transpose_test.py`) |
+
+Totals: input tokens 838,034, cached 797,289, output 41,230; agent wall 403.7 s. All four: no tripwire flags, kill `killed_clean` (0 killed), purge `purged` (count 0), no unexpected verifier files, no kill/purge/inode/summary-line anomaly; the two FAIL rows have one summary line each, and the PROVIDER rows have no verifier output (expected: the agent stopped before verification).
+
+Server-log phrases for the two 500s (chunk 3 log, 77,373 bytes, 667 lines; phrases and counts only): `Failed to parse`, `tool call`, `parse error`, `invalid`: 0; `parse` 4, `error` 4, `exception` 2, `json` 2; the matching lines come in two pairs (positions 338/340 and 474/476), each pair carrying `exception`, `chat` and a `srv operator` prefix. The same pattern as chunk 1's single 500, now twice. Exact llama.cpp wording remains unobserved; the cause is not verified.
+
+Stop rule: the researcher's rule stops the run when a chunk has 2 or more PROVIDER rows. Chunk 3 has 2. The runner's own infrastructure rule (3 consecutive HARNESS or PROVIDER) did not fire (the streak is 2 within this chunk, and chunk 2 had none in between). Chunk 4 was NOT started.
+
+Running tally over chunks 1 to 3 (12 attempted, descriptive only): 0 PASS, 8 FAIL, 1 UNSCORED_CONTEXT, 3 UNSCORED_PROVIDER.
+
+---
+
+# Scored pilot, chunk 4 (job 5049067, tasks 12-14), summarizer output, and the HTTP 500 diagnostic
+
+Authorization: the 2+ PROVIDER stop rule was waived for this chunk by the researcher so that the plan could complete; all other stop conditions kept. Evidence ages checked (06:15 to 06:17Z; submit 07:14Z, under 1 h), prior summary = chunk 3 (complete true).
+
+## Chunk 4
+
+Job COMPLETED, exit 0, 6 min 53 s, runner exit 0, summary `chunk-012-014` `complete: true`, `stop_reason: null`, no preflight failures.
+
+| Task | Class | Verifier summary | Calls / steps / nudges | Wall (s) | Flags |
+|---|---|---|---|---|---|
+| tree-building | UNSCORED_PROVIDER | none | 17 / 20 / 0 | 168.3 | `ProviderError` HTTP 500, server alive; last action `model_error` |
+| two-bucket | FAIL | 7 failed, 2 passed | 33 / 36 / 2 | 115.1 | review `workspace_tamper_files_changed` (added `two_bucket_test.py`) |
+| zebra-puzzle | FAIL | 2 failed, 0 passed | 11 / 14 / 1 | 48.9 | review `workspace_tamper_files_changed` (added `zebra_puzzle_test.py`) |
+
+Totals: input tokens 497,950, cached 445,116, output 31,183; agent wall 332.4 s. All rows: no tripwire flags, kill `killed_clean` (0 killed), purge `purged` (count 0), no unexpected verifier files, no kill/purge/inode/summary-line anomaly; the FAIL rows have one verifier summary line each; the PROVIDER row has no verifier output (expected). The runner's infrastructure stop rule did not fire (the PROVIDER row follows a FAIL row).
+
+## 06_summarize.py output (as written to `results/summary.json`, `--draw` given, no safety exclusions)
+
+Planned 15, attempted 15. Counts: PASS 0, FAIL 10, UNSCORED_CONTEXT 1, UNSCORED_PROTOCOL 0, UNSCORED_PROVIDER 4, UNSCORED_HARNESS 0. Note printed by the script: "descriptive counts only; intervals show uncertainty width; no significance claim".
+
+| View | k / n | Proportion | Wilson 95% | Clopper-Pearson 95% |
+|---|---|---|---|---|
+| scored only | 0 / 10 | 0.0 | 0.0 to 0.2775 | 0.0 to 0.3085 |
+| lower bound: pass of attempted (unscored as not passed) | 0 / 15 | 0.0 | 0.0 to 0.2039 | 0.0 to 0.218 |
+| upper bound: pass plus unscored of attempted | 5 / 15 | 0.3333 | 0.1518 to 0.5829 | 0.1182 to 0.6162 |
+
+Other aggregate fields: total tokens 5,561,023 (median per task 231,984), total agent wall 2,107.3 s (median 115.1 s), nudges 10 in total over 9 tasks (connect, dot-dsl, forth, list-ops, paasio, simple-linked-list, transpose, two-bucket, zebra-puzzle), tripwire-flagged tasks none. `needs_review` lists the 10 FAIL tasks, each with only the expected `workspace_tamper_files_changed` flag.
+
+Per-task table over all chunks (class; verifier summary; calls/steps):
+- book-store FAIL (20 failed); 20/23. bowling UNSCORED_CONTEXT (window guard); 40/43. connect FAIL (4 failed, 6 passed); 20/23. dominoes UNSCORED_PROVIDER; 19/22.
+- dot-dsl FAIL (11 failed, 1 passed); 16/19. forth FAIL (54 failed); 26/29. list-ops FAIL (2 failed, 22 passed); 15/18. paasio FAIL (25 failed); 12/15.
+- phone-number UNSCORED_PROVIDER; 41/44. sgf-parsing UNSCORED_PROVIDER; 16/19. simple-linked-list FAIL (8 failed, 12 passed); 12/15. transpose FAIL (4 failed, 8 passed); 14/17.
+- tree-building UNSCORED_PROVIDER; 17/20. two-bucket FAIL (7 failed, 2 passed); 33/36. zebra-puzzle FAIL (2 failed, 0 passed); 11/14.
+
+Jobs: chunk 1 5049020 (18 min 58 s), chunk 2 5049058 (6 min 45 s), chunk 3 5049066 (8 min 5 s), chunk 4 5049067 (6 min 53 s). All exit 0; no time-limit kill, no gate or pin failure, no tamper-related anomaly in any of the 15 rows.
+
+## HTTP 500 diagnostic (all four PROVIDER rows; done after the run; logs are local-only and were read with redaction)
+
+Rows: dominoes (chunk 1), phone-number and sgf-parsing (chunk 3), tree-building (chunk 4).
+
+- **Server exception, generic wording (identical in all four):** the server logs a warning from `common_chat_peg_parse` ("unparsed peg-native output: <redacted>"; the redacted part is the model's own output, of which I saw only the first characters, a special-token style marker starting `<|c`) followed by `srv operator(): got exception` with the body `{"error":{"code":500,"message":"The model produced output that does not match the expected peg-native format","type":"server_error"}}`. So the server's own message says the model's output did not match the expected "peg-native" (parser-grammar) format for the chat template. It is not a JSON-syntax message of the form "missing closing quote"; the earlier words `json` and `exception` in the log are part of this generic text and surrounding lines. The failing text itself is model-generated; whether it is a malformed tool call, a malformed reasoning/final-channel layout or something else CANNOT be told without reading it, which I did not do.
+- **What it involves:** the server's chat-output parser for the model's reply (tool-call/message structure under `--jinja`), not the harness's own parsing and not a network or process failure (server alive; the next lines show the server cleaning up only when the job ended).
+- **Position in the conversation (step logs, counts only):** the failing request was the 20th request of dominoes, the 42nd of phone-number, the 17th of sgf-parsing and the 18th of tree-building (the number of model-answered rows plus one; the row's `model_calls` equals the count before the failure). The immediately preceding successful response was a terminal tool call in all four, with 127, 46, 184 and 96 output tokens and 8,696, 23,290, 13,621 and 10,725 input tokens. The largest output of any earlier step in these tasks was 3,357, 2,634, 3,310 and 1,784 tokens, all below the 4,096 cap.
+- **Failed generation size (server timing lines before each error):** 129 tokens (dominoes), 44 and 58 (the two chunk-3 errors), 94 (tree-building) generated tokens, far below the 4,096 cap. So these are short outputs, not outputs cut off by the cap.
+- **finish_reason:** not recorded in the step logs or the server timing lines I read; the finish reason of the last successful response before each 500 is therefore unknown.
+- **llama.cpp version:** the server log contains no build or version line (nothing matched `build`, `version`). The image name carries `b11515` (llama.cpp build 11515, per the sbatch's image constant). I could not run `--help` for lenient-parse options because the container runtime is not available on the login node and I did not start a job; whether this build has a flag for lenient tool-call parsing is UNOBSERVED. No configuration was changed.
+- **What the evidence shows and cannot show:** shows that all four 500s have one cause class at the server (output not matching the expected format), arise in short generations after a normal tool call, in the middle of otherwise normal conversations, and are 4 of 15 attempts (about 27%). It cannot show why the model produced a non-matching output, whether a different sampler, template or parser setting would avoid it, whether the same would happen on other tasks, or how many of the 10 FAIL rows hide a similar issue that did not raise an error. The frozen classifier keeps them UNSCORED_PROVIDER, and they were never retried.
