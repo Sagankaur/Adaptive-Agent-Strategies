@@ -167,7 +167,9 @@ def test_retry_starts_from_pristine_workspace(tmp_path):
     run.run_chunk(_draw(), [0], taskroot=tmp_path / "tasks", out_dir=tmp_path / "out", harbor_runner=fake)
     assert fake.seen == [["starter.py"], ["starter.py"]]  # attempt 1 did not see attempt 0's edits
     ws = tmp_path / "tasks" / "polyglot_python_t-b" / "environment" / "workspace"
-    assert (ws / "starter.py").read_text() == "modified"  # final state is the last attempt's, as expected
+    assert (ws / "starter.py").read_text() == "pristine"  # task root is left clean at rest ...
+    kept = tmp_path / "out" / "agent_workspaces" / "t-b-attempt1"  # ... and the last attempt's workspace is kept for review
+    assert (kept / "starter.py").read_text() == "modified" and (kept / "dirty-1.py").exists()
     assert (tmp_path / "out" / "pristine" / "t-b" / "starter.py").read_text() == "pristine"
 
 

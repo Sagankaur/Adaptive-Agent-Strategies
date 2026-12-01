@@ -275,7 +275,7 @@ New directory `$FRESH/tasks_no_oracle_2`, same generator (`06_run_pilot.py gener
 Submitted with `AAS_TASKROOT` = new root, fresh results directory `lifecycle-results-d3c0b`, `AAS_LIFECYCLE=1 AAS_ALLOW_PROVISIONAL_GATE6=1`, evidence from d3c06d36, `--gpus=l40s:1 --time=02:00:00`. Ran 2 min 7 s, runner exit 0, no crash. The static isolation preflight passed.
 
 Row (aggregate fields; a lifecycle result, not scored, not a rate): class `PASS` (numeric reward 1.0), rule 1, `needs_review: true`, anomaly `workspace_tamper_files_changed`, 16 model calls, 19 steps, nudge count 1, last action `submit`, tokens input 87,377 / cached 74,915 / output 5,729, wall 43.1 s, tripwire flags none, no exception, `verifier_consistent: true`, `unexpected_verifier_files: []`, verifier summary 16 passed / 0 failed / 0 errors, one summary line, system-prompt hash equal to the pin.
-- **Why flagged:** the workspace diff recorded two changes: `affine_cipher.py` modified and `affine_cipher_test.py` added. The added file matches a flagged name pattern (it has the same file name as the verifier's test file; the model wrote its own test file). The flag is a review prompt by design, not a failure; the class stayed `PASS`. Expect the same flag whenever the model writes a test file of that name.
+- **Why flagged:** the workspace diff recorded two changes: `affine_cipher.py` modified and `affine_cipher_test.py` added. The added file matches a flagged name pattern (it has the same file name as the verifier's test file; CORRECTION 2026-12-01: it is byte-identical to the verifier's own file, written by the verifier, not by the model; see section 4). The flag is a review prompt by design, not a failure; the class stayed `PASS`.
 - `aas_pre_verifier_kill`: `killed_clean`, killed 0, remaining 0, 1 pass, exec return codes `[0, 0]`, no error.
 - `aas_verifier_purge`: `purged`, count 0, remaining 0, failures 0 (nothing in the verifier directory at the end of the agent run, as expected for a real agent), resolved path ends in the trial's `verifier` directory, i.e. the sibling-of-agent-logs assumption held on a real run.
 - After the kill, Harbor's verifier still ran and produced `reward.txt` and `test-stdout.txt` (the verifier directory afterwards lists exactly those two files; reward 1.0; `exception_info` null).
@@ -361,7 +361,7 @@ Chunk 2: evidence ages checked (06:15 to 06:17Z; submit 06:56Z, about 41 min), `
 
 All four: reward 0.0, last action `submit`, one trial, one verifier summary line, no exception, no HTTP status, no tripwire flags, kill `killed_clean` (0 killed), purge `purged` (count 0), no unexpected verifier files, no kill/purge/inode/summary-line anomaly. Totals: input tokens 468,170, cached 402,403, output 27,846; agent wall 322.7 s. No PROVIDER, PROTOCOL, HARNESS or CONTEXT rows in this chunk.
 
-Running tally over chunks 1 and 2 (8 attempted, descriptive only): 0 PASS, 6 FAIL, 1 UNSCORED_CONTEXT, 1 UNSCORED_PROVIDER. Observation (not a conclusion): every model-written test file shares the verifier's naming scheme (`<task>_test.py`), so every FAIL row carries the review flag; the model appears to write and run its own tests before submitting.
+Running tally over chunks 1 and 2 (8 attempted, descriptive only): 0 PASS, 6 FAIL, 1 UNSCORED_CONTEXT, 1 UNSCORED_PROVIDER. Observation (CORRECTED 2026-12-01, see section 4: the original sentence said the model wrote these files; they are the verifier's own byte-identical copies, so the flag on these rows says nothing about model behaviour).
 
 ---
 
@@ -391,7 +391,7 @@ Evidence ages checked (about 06:15 to 06:17Z; submit 07:05Z, under 1 h), prior s
 
 | Task | Class | Verifier summary | Calls / steps / nudges | Wall (s) | Flags |
 |---|---|---|---|---|---|
-| phone-number | UNSCORED_PROVIDER | none | 41 / 44 / 0 | 144.1 | `ProviderError` HTTP 500, server alive; last action `model_error`; workspace flagged `test_file.py`, `test_long.py`, `test_long2.py` (model-written files, not reviewed as a verdict) |
+| phone-number | UNSCORED_PROVIDER | none | 41 / 44 / 0 | 144.1 | `ProviderError` HTTP 500, server alive; last action `model_error`; workspace flagged `test_file.py`, `test_long.py`, `test_long2.py` (these three are genuinely model-written; no verifier ran in that row) |
 | sgf-parsing | UNSCORED_PROVIDER | none | 16 / 19 / 0 | 189.7 | `ProviderError` HTTP 500, server alive; last action `model_error` |
 | simple-linked-list | FAIL | 8 failed, 12 passed | 12 / 15 / 1 | 32.0 | review `workspace_tamper_files_changed` (added `simple_linked_list_test.py`) |
 | transpose | FAIL | 4 failed, 8 passed | 14 / 17 / 1 | 37.9 | review `workspace_tamper_files_changed` (added `transpose_test.py`) |
@@ -453,3 +453,42 @@ Rows: dominoes (chunk 1), phone-number and sgf-parsing (chunk 3), tree-building 
 - **finish_reason:** not recorded in the step logs or the server timing lines I read; the finish reason of the last successful response before each 500 is therefore unknown.
 - **llama.cpp version:** the server log contains no build or version line (nothing matched `build`, `version`). The image name carries `b11515` (llama.cpp build 11515, per the sbatch's image constant). I could not run `--help` for lenient-parse options because the container runtime is not available on the login node and I did not start a job; whether this build has a flag for lenient tool-call parsing is UNOBSERVED. No configuration was changed.
 - **What the evidence shows and cannot show:** shows that all four 500s have one cause class at the server (output not matching the expected format), arise in short generations after a normal tool call, in the middle of otherwise normal conversations, and are 4 of 15 attempts (about 27%). It cannot show why the model produced a non-matching output, whether a different sampler, template or parser setting would avoid it, whether the same would happen on other tasks, or how many of the 10 FAIL rows hide a similar issue that did not raise an error. The frozen classifier keeps them UNSCORED_PROVIDER, and they were never retried.
+
+---
+
+# Pilot 2 preparation at commit ad8f654b3be07684a5c1cc2f564635f181e5973d: gates pass; the model-free probe lifecycle FAILED (stopped); correction to earlier pilot-1 notes
+
+`$FRESH` is the pilot staging directory on scratch. No scored block and no S0r pass was started. The old checkout (`source`, d3c06d36), pilot-1 results and earlier task roots were not touched.
+
+## 1. Restage and pins
+
+New checkout `source-p2` at `ad8f654b...` (clean tree; `source` left at d3c06d36). Fresh task root `tasks_no_oracle_3` from the same generator and the same pinned deps (polyglot `7e0611e7`, harbor `1e5c5c6d`): manifest sha256 `b58dd8abda30b088584e2307cb5907bca4cbced3e3004a888e715ce922e3e9d1`, byte-identical (`cmp`) to the pin and the old manifests; all 16 workspaces hold exactly one stub file (for example `affine_cipher.py` 83 bytes), no cache, oracle, solution or example names; everything outside the workspaces is identical to the pilot-1 root. Pins recomputed with the new code, all equal to the protocol: S0 JSON `0baa253b...c6ecac`, S0 prompt `d83c69932d1fb64eae533f10236997d5d8beb5a76a424764f81f816edc3e6652`, S1 JSON `2d3ae94424b3c67550095d40db112c22e7e822844c5925ca657ad982e9ae378e`, S1 prompt `30468413a14e66db209bb0e2549430ffb0e79f04e77becbd10dd3fcd45a52475`, task SIF `1188aca0...ec56d8`, patch `cc0aa94d...fd48f`, draw `ff4e687c...367ca6`, pool `8c686324...`.
+
+## 2. Gates at this commit (all L40S, sample task book-store of the new root, `AAS_SOURCE=source-p2`, argv of the pilot-1 lifecycle job 5047876 for the argv-mode probes)
+
+| Probe | Job | Time | Result |
+|---|---|---|---|
+| Gate 7 | 5049262 | 21 s | passed, self-check ok |
+| Gate 6, argv mode | 5049263 | 30 s | passed (21 checks), self-check without `--allow-provisional` ok |
+| Tamper probe | 5049265 | 1 min 45 s | passed (20 of 20 checks; writer not alive during the verifier; `reward.json` absent after, both trials) |
+
+`source_commit` in each file equals the full commit exactly. Strict validation on the login node (`--require-dynamic-checks --job-log-root --expected-partition gpu --expected-gpu-type l40s --expected-manifest-sha256`, `--profile tamper` for the tamper file, no provisional flag): all three `evidence_ok`. Caveat from the protocol: gate 6's argv should come from this commit's own lifecycle trial; the old argv (same mount set in pilot 1) was used here and the lifecycle argv must be compared when available.
+
+## 3. Model-free run_tests probe lifecycle (job 5049269): FAILED, stopped
+
+Submitted `10_pilot2_block.sbatch` with `AAS_LIFECYCLE=1 AAS_AGENT_IMPORT_PATH=environments.run_tests_probe_agent:RunTestsProbeAgent`, all pilot-2 pins and frozen values (retry 2, 5 calls, tail 3,000, 60 s, seed root 20261201), the three evidence files above, a fresh lifecycle results directory, `--gpus=l40s:1 --time=02:00:00`. The sbatch's pin and evidence checks passed (both arms' strategy and prompt hashes verified), the server came up, and the runner ran 1 min 42 s total, exit 3.
+
+- **S0 arm:** ran. Scripted agent made 1 call and submitted; 4 steps; verifier ran (16 failed, 0 passed, as expected for the unmodified stub), class `FAIL`, no run_tests activity (all run_tests counters 0), review flag `workspace_tamper_files_changed` (see the correction below).
+- **S1 arm: did NOT run.** The block stopped with `stop_reason: static_isolation_preflight_failed` for the S1 arm before any trial. So none of the probe's required observations exist: `upload_dir` under Harbor 0.23 plus the UDS patch, pytest in the task image, call success, cleanup verification, residue scan result and runtime, staged-set equality with the verifier's, runner classification of S1, and absence of files left in `/app` are all UNOBSERVED. The tool has still never run in a container.
+
+**Cause (found by listing names and hashes only):** the verifier writes its own test file into the bound workspace. After the S0 arm, `tasks_no_oracle_3/polyglot_python_affine-cipher/environment/workspace` holds `affine_cipher_test.py` (2,797 bytes, sha256 `4d9dac99...ef54`, byte-identical to the verifier's `tests/affine_cipher_test.py`) plus `.pytest_cache` and `__pycache__`. The S1 arm's static preflight (verifier test file names absent from the workspace) therefore fails, because in a paired block the second arm runs on the workspace the first arm's verification left behind and the pristine restore happens after the preflight, not before. This is a design defect of the paired block (one task, two arms in one results directory), not caught offline because the fakes leave no verifier artefacts. It would stop EVERY paired block after its first arm.
+
+**Fix needed (not applied; no code edits on the cluster):** restore the task workspace from the shared pristine snapshot BEFORE the static preflight of every trial of the second arm (and keep restoring before each trial), and add a test in which the fake Harbor writes the test file into the workspace after arm 1. Also decide how the review flag should treat verifier artefacts (next section).
+
+## 4. Correction to earlier notes (pilot 1 interpretation)
+
+I reported in updates 8 and the chunk reports that the added `<task>_test.py` files in the pilot-1 rows were "model-written test files" and that "the model writes and runs its own tests before submitting". **That was wrong.** Checked now by hash: in all 11 pilot-1 rows where `workspace_tamper_files_changed` listed an added test file (book-store, connect, dot-dsl, forth, list-ops, paasio incl. `test_utils.py`, simple-linked-list, transpose, two-bucket, zebra-puzzle, plus the lifecycle runs), the added file is byte-identical to the verifier's own test file; the model-free scripted probe agent (which writes nothing) produced the same file with the same hash. So the flag fired on a verifier artefact (the verifier copies its tests into `/app` and runs pytest there, leaving `.pytest_cache` and `__pycache__`), not on anything the model did. Consequences: (a) the routine flag carries no information about model behaviour in pilot 1 and the review should be done on the flag's real content (files that are NOT byte-identical to the verifier's); (b) the statement that the model "writes its own tests" is unsupported; my diagnostic's `test_cmds 0` is consistent with the model not running tests at all (the agent had no visible tests; the S0 `run_visible_tests` check is a no-op), and the count of python commands (3 to 16 per task) remains unexplained; (c) the phone-number PROVIDER row's three flagged files (`test_file.py`, `test_long.py`, `test_long2.py`) were not verifier files (no verifier ran there) and ARE model-written; (d) the pilot-1 result note and the pilot-2 protocol text that call these flagged files "model-written" or describe the model writing tests need the same correction (the researcher's reviewers, not me, should make the edit).
+
+## 5. Not run
+
+Step 4 (real-model lifecycle of both arms), the dry validation of all pilot-2 sbatch evidence, and the exact block-1 and S0r command lines were not produced because step 3 failed (stop at the first failure). Jobs in this section: 5049262, 5049263, 5049265, 5049269.

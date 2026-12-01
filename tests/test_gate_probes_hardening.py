@@ -486,8 +486,9 @@ def test_unchanged_workspace_has_no_changes(tmp_path):
     pristine, current = tmp_path / "p", tmp_path / "c"
     _ws(pristine, BASE_FILES)
     _ws(current, BASE_FILES)
-    assert run.workspace_changes(pristine, current) == {"workspace_changes": {"count": 0, "files": []},
-                                                        "workspace_flagged": []}
+    assert run.workspace_changes(pristine, current) == {
+        "workspace_changes": {"count": 0, "files": []}, "workspace_flagged": [],
+        "verifier_artifacts": {"test_files": 0, "test_file_names": [], "cache_files": 0, "count": 0}}
 
 
 def test_flagged_workspace_is_reviewed_not_failed(tmp_path):

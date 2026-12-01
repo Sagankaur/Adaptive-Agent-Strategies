@@ -589,6 +589,7 @@ def sanitized_row(
         "reward_file_mtime": ev.get("reward_file_mtime"), "test_stdout_mtime": ev.get("test_stdout_mtime"),
         "reward_file_uid": ev.get("reward_file_uid"), "verifier_read_problem": ev.get("verifier_read_problem"),
         "workspace_changes": ev.get("workspace_changes"), "workspace_flagged": ev.get("workspace_flagged", []),
+        "verifier_artifacts": ev.get("verifier_artifacts"),
         "unexpected_verifier_files": ev.get("unexpected_verifier_files", []),
         "verifier_purge": ev.get("verifier_purge"), "pre_verifier_kill": ev.get("pre_verifier_kill"),
         "verifier_summary_lines": ev.get("verifier_summary_lines"),
@@ -778,15 +779,59 @@ def _workspace_files(root: Path) -> dict[str, str | None]:
     return out
 
 
-def workspace_changes(pristine: Path, current: Path) -> dict[str, Any]:
+def _cache_file_count(root: Path) -> int:
+    """Files under __pycache__ / .pytest_cache anywhere in ``root`` (counted, never listed)."""
+    count = 0
+    if not root.is_dir():
+        return count
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        parts = set(Path(dirpath).relative_to(root).parts)
+        if parts & _WORKSPACE_IGNORED_DIRS:
+            count += len(filenames)
+        # entries directly inside an ignored dir are counted when the walk reaches that dir
+    return count
+
+
+def tree_digest(root: Path) -> dict[str, str | None]:
+    """Complete tree listing for the restore check: every file (sha256, or None if not regular), every directory
+    (key ends with '/'), caches included. Names and hashes only."""
+    out: dict[str, str | None] = {}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        for d in dirnames:
+            out[(base / d).relative_to(root).as_posix() + "/"] = None
+        for name in filenames:
+            full = base / name
+            data, _problem = read_regular_capped(full, MAX_WORKSPACE_HASH_BYTES)
+            out[full.relative_to(root).as_posix()] = hashlib.sha256(data).hexdigest() if data is not None else None
+    return out
+
+
+def _verifier_test_hashes(tests_dir: Path | None) -> dict[str, str]:
+    """{path relative to the tests dir: sha256} of the verifier's own files (the verifier copies them into /app)."""
+    if tests_dir is None or not tests_dir.is_dir():
+        return {}
+    return {rel: h for rel, h in tree_digest(tests_dir).items() if h is not None and not rel.startswith(".meta/")}
+
+
+def workspace_changes(pristine: Path, current: Path, verifier_tests: Path | None = None) -> dict[str, Any]:
     """Post-hoc detection: which files under /app (the bound workspace) the agent added, changed or deleted.
 
     Names, statuses and hashes only. Files like conftest.py, sitecustomize.py, pytest.ini, setup.cfg, tox.ini,
     pyproject.toml, *.pth, symlinks or any test-named file are FLAGGED for review (never auto-failed): a change
     there can produce a genuine pass without touching the reward files.
+
+    VERIFIER ARTIFACTS are not changes by the agent and never set the flag: the verifier copies its own test files into
+    /app and runs pytest there (cluster: byte-identical copies of ``<task>/tests/*``, plus ``.pytest_cache`` and
+    ``__pycache__``). A file is a verifier artifact only if it has the SAME RELATIVE PATH and the SAME SHA-256 as a
+    verifier test file (a model-written file with the verifier's name but other content is still a change and is
+    flagged; a file with identical bytes under another name is also still flagged: nobody but the model can have
+    created that name). Cache directories are counted, not listed. The artifact counts are recorded separately.
     """
     before, after = _workspace_files(pristine), _workspace_files(current)
+    vmap = _verifier_test_hashes(verifier_tests)
     changes = []
+    artifacts: list[str] = []
     for rel in sorted(set(before) | set(after)):
         if rel not in before:
             status = "added"
@@ -796,17 +841,27 @@ def workspace_changes(pristine: Path, current: Path) -> dict[str, Any]:
             status = "modified"
         else:
             continue
+        if status != "deleted" and after.get(rel) is not None and vmap.get(rel) == after[rel]:
+            artifacts.append(rel)
+            continue
         changes.append({"path": rel, "status": status, "sha256": after.get(rel)})
     flagged = [c["path"] for c in changes if _workspace_flag(c["path"]) or (c["status"] != "deleted" and c["sha256"] is None)]
+    cache_files = _cache_file_count(current) - _cache_file_count(pristine)
     return {"workspace_changes": {"count": len(changes), "files": changes[:MAX_WORKSPACE_REPORTED]},
-            "workspace_flagged": flagged[:MAX_WORKSPACE_REPORTED]}
+            "workspace_flagged": flagged[:MAX_WORKSPACE_REPORTED],
+            "verifier_artifacts": {"test_files": len(artifacts), "test_file_names": artifacts[:MAX_WORKSPACE_REPORTED],
+                                   "cache_files": max(0, cache_files), "count": len(artifacts) + max(0, cache_files)}}
 
 
 def restore_workspace(task_path: Path, snapshot: Path) -> None:
+    """Replace the bound workspace by the snapshot (everything new is removed: files, caches, directories) and verify
+    that the restored tree equals the snapshot by names and sha256; raises PristineUnavailable otherwise."""
     workspace = _workspace(task_path)
     if workspace.exists():
         shutil.rmtree(workspace)
     shutil.copytree(snapshot, workspace)
+    if tree_digest(workspace) != tree_digest(snapshot):
+        raise PristineUnavailable(f"{task_path.name}: restored workspace differs from the snapshot")
 
 
 # ---------------------------------------------------------------------- the chunk
@@ -882,7 +937,22 @@ def _run_chunk(
     out_dir.mkdir(parents=True, exist_ok=True)
     stop_reason: str | None = None
     failed_checks: dict[str, list[str]] = {}
-    if preflight is not None:
+    # Restore the pristine workspace BEFORE the static preflight (and before any dirty-workspace judgement): in a paired
+    # block the second arm finds the first arm's verifier artifacts (its test file, .pytest_cache, __pycache__) in the
+    # bound workspace. ensure_pristine refuses a first snapshot when an arm already ran on this task; restore_workspace
+    # verifies the restored tree equals the snapshot, so the preflight sees the restored state.
+    for index in ordered:
+        task_id = sample[index]
+        if _final_path(out_dir, task_id).is_file():
+            continue
+        task_path = taskroot / f"polyglot_python_{task_id}"
+        try:
+            restore_workspace(task_path, ensure_pristine(task_path, out_dir, task_id, snapshot_root=snapshot_root,
+                                                         attempts_dirs=attempts_dirs))
+        except PristineUnavailable:
+            stop_reason = "pristine_workspace_unavailable"
+            break
+    if preflight is not None and stop_reason is None:
         for index in ordered:
             task_id = sample[index]
             if _final_path(out_dir, task_id).is_file():
@@ -928,7 +998,7 @@ def _run_chunk(
             measured = clock() - started
             ev = extract_evidence(jobs_dir, exit_code)
             try:
-                ev.update(workspace_changes(snapshot, _workspace(task_path)))
+                ev.update(workspace_changes(snapshot, _workspace(task_path), task_path / "tests"))
             except Exception:  # noqa: BLE001 - detection must never abort the chunk; an error is itself flagged
                 ev.update({"workspace_changes": {"count": None, "files": []}, "workspace_flagged": ["<diff_error>"]})
             ev["arm"] = (row_extra or {}).get("arm")
@@ -946,6 +1016,16 @@ def _run_chunk(
         final.write_text(json.dumps(row, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         ran.append(task_id)
         print(json.dumps(row, sort_keys=True), flush=True)
+        # Leave the task root clean at rest: the verifier's own test file and caches sit in the bound workspace after the
+        # trial and would otherwise be found by later gate probes (gate 6 scans a copy of this workspace) and static checks.
+        # The agent's final workspace is kept for review (LOCAL-ONLY: it also holds the verifier's own test copy and caches).
+        try:
+            shutil.copytree(_workspace(task_path), out_dir / "agent_workspaces" / f"{task_id}-attempt{attempt}",
+                            dirs_exist_ok=True)
+            restore_workspace(task_path, snapshot)
+        except (PristineUnavailable, OSError):
+            stop_reason = "pristine_workspace_unavailable"
+            break
         if TRIPWIRE_STOP_FLAGS & set(row["tripwire_flags"]):
             stop_reason = "tripwire_namespace_or_mount"
             break

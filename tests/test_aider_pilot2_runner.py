@@ -597,3 +597,152 @@ def test_sbatch_block_size_guards_and_replicate_option():
             return subprocess.run([bash, "-c", script], capture_output=True, text=True).stdout.strip().endswith("passed")
         assert run_guard("4", 0) and not run_guard("0-1", 0) and not run_guard("x", 0)
         assert run_guard("0-2", 1) and run_guard("5", 1) and not run_guard("0-3", 1)
+
+
+# ------------------------------------------------------------------ verifier artifacts in the bound workspace
+VERIFIER_TEST = "def test_x():\n    assert solution() == 1\n"
+
+
+def _tasks_with_tests(tmp_path):
+    _tasks(tmp_path)
+    for t in SAMPLE + ["t-a"]:
+        d = tmp_path / "tasks" / f"polyglot_python_{t}" / "tests"
+        d.mkdir(exist_ok=True)
+        (d / f"{t.replace('-', '_')}_test.py").write_text(VERIFIER_TEST)
+        (d / "test.sh").write_text("#!/bin/bash\n")
+
+
+def _real_preflight(tid, task_path):
+    return chk.check_task_static(task_path, f'source: "{task_path / "environment" / "workspace"}"\n')
+
+
+class VerifierWritingFake(ArmFake):
+    """Like the real verifier: after the trial, its own test file, .pytest_cache and __pycache__ are in /app."""
+
+    def __call__(self, task_id, attempt, task_path, jobs_dir):
+        ws = task_path / "environment" / "workspace"
+        (ws / "starter.py").write_text(f"solution by {self.arm}")  # the arm's own work
+        rc = super().__call__(task_id, attempt, task_path, jobs_dir)
+        (ws / f"{task_id.replace('-', '_')}_test.py").write_text(VERIFIER_TEST)
+        (ws / ".pytest_cache" / "v").mkdir(parents=True)
+        (ws / ".pytest_cache" / "v" / "x").write_text("c")
+        (ws / "__pycache__").mkdir()
+        (ws / "__pycache__" / "m.pyc").write_bytes(b"\0")
+        return rc
+
+
+def test_second_arm_passes_the_static_preflight_after_the_first_arms_verifier_artifacts(tmp_path):
+    _tasks_with_tests(tmp_path)
+    scripts = _scripts([0.0] * 6, [0.0] * 6)
+    arms = _arms(tmp_path, scripts, [])
+    for arm in arms:
+        arms[arm]["runner"] = VerifierWritingFake(arm, scripts[arm], [])
+        arms[arm]["preflight"] = _real_preflight
+    block = run.run_paired_block(_draw(), [0], taskroot=tmp_path / "tasks", out_root=tmp_path / "out", arms=arms)
+    assert block["complete"] and block["stop_reason"] is None, block
+    ws = tmp_path / "tasks" / "polyglot_python_t-b" / "environment" / "workspace"
+    assert not (ws / "t_b_test.py").exists() and not (ws / ".pytest_cache").exists()  # task root left clean at rest
+    for arm in ("S0", "S1"):
+        row = json.loads((tmp_path / "out" / arm / "final" / "t-b.json").read_text())
+        assert row["workspace_flagged"] == []
+        assert row["verifier_artifacts"]["test_files"] == 1 and row["verifier_artifacts"]["cache_files"] == 2
+        assert {c["path"] for c in row["workspace_changes"]["files"]} == {"starter.py"}  # only the arm's own work
+    # an interrupted run or an older runner leaves the artifacts at rest: the next trial must restore BEFORE its preflight
+    (ws / 't_b_test.py').write_text(VERIFIER_TEST)
+    (ws / '.pytest_cache').mkdir()
+    # a later trial of the same task (here: the S0r pass) also starts from the restored state
+    fp = run.arm_fingerprint({"mode": "scored", "seed_root": 20261202}, "S0r", "a" * 64, "p" * 64, {})
+    s = run.run_chunk(_draw(), [0], taskroot=tmp_path / "tasks", out_dir=tmp_path / "out" / "S0r",
+                      harbor_runner=VerifierWritingFake("S0r", scripts["S0"], []), fingerprint=fp,
+                      preflight=_real_preflight, row_extra={"arm": "S0r", "strategy_sha256": "s" * 64, "edit_origin": None},
+                      snapshot_root=tmp_path / "out" / "pristine",
+                      attempts_dirs=[tmp_path / "out" / a for a in ("S0", "S1", "S0r")])
+    assert s["complete"] and s["stop_reason"] is None
+
+
+def test_a_dirty_snapshot_is_still_refused(tmp_path):
+    _tasks_with_tests(tmp_path)
+    # (a) a snapshot that itself contains the verifier test file (taken from a dirty workspace) fails the preflight
+    snap = tmp_path / "out" / "pristine" / "t-b"
+    snap.mkdir(parents=True)
+    (snap / "starter.py").write_text("pristine")
+    (snap / "t_b_test.py").write_text(VERIFIER_TEST)
+    s = run.run_chunk(_draw(), [0], taskroot=tmp_path / "tasks", out_dir=tmp_path / "out" / "S0",
+                      harbor_runner=lambda *a: pytest.fail("must not run"), preflight=_real_preflight,
+                      snapshot_root=tmp_path / "out" / "pristine")
+    assert s["stop_reason"] == "static_isolation_preflight_failed"
+    assert "verifier_test_filenames_absent_from_workspace" in s["preflight_failed_checks"]["t-b"]
+    # (b) attempts exist, no snapshot: refused (a first snapshot would capture an arm's solution)
+    shutil.rmtree(tmp_path / "out" / "pristine")
+    (tmp_path / "out" / "S1").mkdir()
+    (tmp_path / "out" / "S1" / "attempts.jsonl").write_text(json.dumps({"task_id": "t-b"}) + "\n")
+    s = run.run_chunk(_draw(), [0], taskroot=tmp_path / "tasks", out_dir=tmp_path / "out" / "S0",
+                      harbor_runner=lambda *a: pytest.fail("must not run"), preflight=_real_preflight,
+                      snapshot_root=tmp_path / "out" / "pristine",
+                      attempts_dirs=[tmp_path / "out" / "S0", tmp_path / "out" / "S1"])
+    assert s["stop_reason"] == "pristine_workspace_unavailable"
+
+
+def test_restore_removes_new_entries_and_verifies_the_tree(tmp_path, monkeypatch):
+    _tasks(tmp_path)
+    task = tmp_path / "tasks" / "polyglot_python_t-b"
+    ws = task / "environment" / "workspace"
+    snap = run.ensure_pristine(task, tmp_path / "out", "t-b")
+    (ws / "extra_dir" / "deep").mkdir(parents=True)
+    (ws / "extra_dir" / "deep" / "f.py").write_text("x")
+    (ws / ".pytest_cache").mkdir()
+    (ws / "__pycache__").mkdir()
+    (ws / "starter.py").write_text("changed")
+    run.restore_workspace(task, snap)
+    assert run.tree_digest(ws) == run.tree_digest(snap) == {"starter.py": hashlib.sha256(b"pristine").hexdigest()}
+    real_copytree = shutil.copytree
+
+    def sloppy(src, dst, *a, **k):
+        real_copytree(src, dst, *a, **k)
+        (Path(dst) / "stray.txt").write_text("stray")
+
+    monkeypatch.setattr(run.shutil, "copytree", sloppy)
+    with pytest.raises(run.PristineUnavailable):
+        run.restore_workspace(task, snap)
+
+
+def _vws(root, files):
+    for rel, text in files.items():
+        f = root / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text)
+
+
+def test_workspace_diff_classifies_verifier_artifacts_and_keeps_model_written_files_flagged(tmp_path):
+    pristine, current, tests = tmp_path / "p", tmp_path / "c", tmp_path / "tests"
+    _vws(pristine, {"phone_number.py": "stub"})
+    _vws(tests, {"phone_number_test.py": VERIFIER_TEST, "test.sh": "#!/bin/bash", ".meta/config.json": "{}"})
+    _vws(current, {
+        "phone_number.py": "def clean(x): ...",                  # model work, not flagged
+        "phone_number_test.py": VERIFIER_TEST,                    # verifier copy: same name, same bytes -> artifact
+        "test_file.py": "def test_a(): pass",                     # model-written scratch tests -> flagged
+        "test_long.py": "def test_b(): pass",
+        "copy_of_verifier_test.py": VERIFIER_TEST,                # same bytes, DIFFERENT name -> still flagged
+        ".pytest_cache/v/cache": "x", "__pycache__/phone_number.pyc": "y",   # verifier-created caches
+    })
+    res = run.workspace_changes(pristine, current, tests)
+    assert sorted(res["workspace_flagged"]) == ["copy_of_verifier_test.py", "test_file.py", "test_long.py"]
+    assert "phone_number_test.py" not in json.dumps(res["workspace_changes"])
+    assert res["verifier_artifacts"] == {"test_files": 1, "test_file_names": ["phone_number_test.py"], "cache_files": 2,
+                                         "count": 3}
+    # same NAME as the verifier's file but other content (a model-written or edited test file) is still flagged
+    _vws(current, {"phone_number_test.py": "def test_mine(): assert True"})
+    res = run.workspace_changes(pristine, current, tests)
+    assert "phone_number_test.py" in res["workspace_flagged"] and res["verifier_artifacts"]["test_files"] == 0
+    # without the verifier tests dir nothing is an artifact (old behaviour)
+    assert "phone_number_test.py" in run.workspace_changes(pristine, current)["workspace_flagged"]
+
+
+def test_chunk_row_has_no_flag_for_the_verifiers_own_test_file(tmp_path):
+    _tasks_with_tests(tmp_path)
+    plan = {t: {"steps": [_step("submit")], "reward": 0.0} for t in SAMPLE}
+    summary = run.run_chunk(_draw(), [0], taskroot=tmp_path / "tasks", out_dir=tmp_path / "out",
+                            harbor_runner=VerifierWritingFake("S0", plan, []), server_alive=lambda: True)
+    row = summary["rows"][0]
+    assert row["class"] == "FAIL" and row["workspace_flagged"] == [] and not row["needs_review"]
+    assert row["verifier_artifacts"]["test_files"] == 1 and row["verifier_artifacts"]["cache_files"] == 2
