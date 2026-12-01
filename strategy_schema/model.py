@@ -370,9 +370,10 @@ class Strategy(_Frozen):
             lines.append("Verification: none required.")
         if Check.RUN_TESTS_TOOL in v.checks:
             lines.append(
-                "Test feedback: you may call the run_tests tool (it takes no arguments) to run the task's checking "
-                "tests on your current solution. It returns only the end of the test output, can be called a "
-                "limited number of times, and each call uses one step."
+                "Test feedback: before you submit, you must call the run_tests tool (it takes no arguments) at least "
+                "once to run the task's checking tests on your current solution; a submit is refused until you have. "
+                "It returns only the end of the test output, can be called a limited number of times, and each call "
+                "uses one step."
             )
 
         retry_on = ", ".join(sorted(r.retry_on)) or "nothing"

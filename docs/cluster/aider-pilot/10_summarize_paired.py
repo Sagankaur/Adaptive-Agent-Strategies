@@ -145,6 +145,8 @@ def paired_summary(rows_s0: list[dict[str, Any]], rows_s1: list[dict[str, Any]],
             "s0_review": bool(r0.get("needs_review")), "s1_review": bool(r1.get("needs_review")),
             "s0_provider_retries": r0.get("provider_retries", 0), "s1_provider_retries": r1.get("provider_retries", 0),
             "s1_run_tests_calls": rt.get("run_tests_calls"), "s1_run_tests_ran": rt.get("run_tests_ran"),
+            "s1_run_tests_successes": r1.get("run_tests_successes"), "s1_submit_refusals": r1.get("submit_refusals"),
+            "s1_gate_exit": (r1.get("submit_gate") or {}).get("exit"), "s1_tool_use": r1.get("run_tests_use"),
             "s1_first_run_failed": rt.get("run_tests_first_failed"), "s1_first_run_passed": rt.get("run_tests_first_passed"),
             "s1_last_run_failed": rt.get("run_tests_last_failed"), "s1_last_run_passed": rt.get("run_tests_last_passed"),
             "s1_last_run_errors": rt.get("run_tests_last_errors"),
@@ -181,6 +183,14 @@ def paired_summary(rows_s0: list[dict[str, Any]], rows_s1: list[dict[str, Any]],
         "s1_tool_use": {
             "tasks_with_at_least_one_run_tests_call": len(tool_tasks),
             "run_tests_calls_total": sum(t["s1_run_tests_calls"] or 0 for t in per_task),
+            "tool_use_counts": {k: sum(1 for t in per_task if t["s1_tool_use"] == k)
+                                for k in ("forced", "voluntary", "none")},
+            "forced_tasks": sorted(t["task_id"] for t in per_task if t["s1_tool_use"] == "forced"),
+            "voluntary_tasks": sorted(t["task_id"] for t in per_task if t["s1_tool_use"] == "voluntary"),
+            "tasks_without_a_successful_run": sorted(t["task_id"] for t in per_task if t["s1_tool_use"] == "none"),
+            "submit_refusals_total": sum(t["s1_submit_refusals"] or 0 for t in per_task),
+            "gate_exit_counts": {k: sum(1 for t in per_task if t["s1_gate_exit"] == k) for k in sorted(
+                {t["s1_gate_exit"] for t in per_task if t["s1_gate_exit"]})},
             "tasks_with_calls_but_no_successful_run": sorted(
                 t["task_id"] for t in per_task if t["s1_run_tests_calls"] and not t["s1_run_tests_ran"]),
             "tasks_last_run_all_green_but_not_pass": sorted(
@@ -207,14 +217,16 @@ def paired_summary(rows_s0: list[dict[str, Any]], rows_s1: list[dict[str, Any]],
 def markdown_table(result: dict[str, Any]) -> str:
     has_r = result.get("noise_reference_s0_vs_s0r") is not None
     lines = ["| task | first arm | S0 | " + ("S0r | " if has_r else "") + "S1 | retries S0/S1 | S1 run_tests calls | "
-             "S1 first run (passed/failed) | S1 last run (passed/failed) |",
-             "|---|---|---|" + ("---|" if has_r else "") + "---|---|---:|---|---|"]
+             "S1 tool use (successes / submit refusals / gate exit) | S1 first run (passed/failed) | S1 last run (passed/failed) |",
+             "|---|---|---|" + ("---|" if has_r else "") + "---|---|---:|---|---|---|"]
     for t in result["per_task"]:
         first = f"{t['s1_first_run_passed']}/{t['s1_first_run_failed']}" if t["s1_run_tests_ran"] else "-"
         last = f"{t['s1_last_run_passed']}/{t['s1_last_run_failed']}" if t["s1_run_tests_ran"] else "-"
         mid = f"{t['s0r_class']} | " if has_r else ""
         lines.append(f"| {t['task_id']} | {t['first_arm']} | {t['s0_class']} | {mid}{t['s1_class']} | "
-                     f"{t['s0_provider_retries']}/{t['s1_provider_retries']} | {t['s1_run_tests_calls'] or 0} | {first} | {last} |")
+                     f"{t['s0_provider_retries']}/{t['s1_provider_retries']} | {t['s1_run_tests_calls'] or 0} | "
+                     f"{t['s1_tool_use']} ({t['s1_run_tests_successes']} / {t['s1_submit_refusals']} / {t['s1_gate_exit']}) | "
+                     f"{first} | {last} |")
     for name, view in result["paired_views"].items():
         lines += ["", f"S0 vs S1, {name}: n={view['n']} both_pass={view['both_pass']} "
                       f"s0_pass_s1_not={view['s0_pass_s1_not']} s1_pass_s0_not={view['s1_pass_s0_not']} "

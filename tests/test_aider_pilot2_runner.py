@@ -64,12 +64,19 @@ def _rt_step(outcome="ran", passed=3, failed=1, errors=0, **kw):
     return row
 
 
-def _job_with_meta(jobs_dir, rt_meta, **kw):
+GATE_OK = {"enabled": True, "refusals": 0, "exit": "satisfied", "run_tests_successes_at_submit": 1, "max_refusals": 3}
+
+
+def _job_with_meta(jobs_dir, rt_meta, gate="default", **kw):
     make_job(jobs_dir, **kw)
     result = next(jobs_dir.glob("*/*/result.json"))
     data = json.loads(result.read_text())
     if rt_meta is not None:
         data["agent_result"]["metadata"]["aas_run_tests"] = rt_meta
+        if gate == "default":
+            gate = GATE_OK
+    if isinstance(gate, dict):
+        data["agent_result"]["metadata"]["aas_submit_gate"] = gate
     data["agent_result"]["metadata"]["aas_provider_retries"] = 1
     result.write_text(json.dumps(data))
 
@@ -168,7 +175,7 @@ def test_s1_row_needs_a_clean_run_tests_record(tmp_path):
     ev = run.extract_evidence(tmp_path / "ok", 0)
     assert run.classify({**ev, "arm": "S1"})["class"] == "PASS"
     assert ev["provider_retries_meta"] == 1
-    _job_with_meta(tmp_path / "missing", None, steps=steps, reward=1.0)
+    _job_with_meta(tmp_path / "missing", None, gate=GATE_OK, steps=steps, reward=1.0)
     v = run.classify({**run.extract_evidence(tmp_path / "missing", 0), "arm": "S1"})
     assert (v["class"], v["anomaly"]) == ("UNSCORED_PROTOCOL", "run_tests_record_missing")
     for bad in ({"cleanup_failed": 1}, {"residue_hits": 2}):
@@ -179,7 +186,7 @@ def test_s1_row_needs_a_clean_run_tests_record(tmp_path):
 
 
 def test_s0_row_with_run_tests_activity_is_refused(tmp_path):
-    _job_with_meta(tmp_path / "a", RT_META, steps=[_step("submit")], reward=0.0)
+    _job_with_meta(tmp_path / "a", RT_META, gate=None, steps=[_step("submit")], reward=0.0)
     v = run.classify({**run.extract_evidence(tmp_path / "a", 0), "arm": "S0"})
     assert v["anomaly"] == "run_tests_in_s0_arm" and v["class"] == "UNSCORED_PROTOCOL"
     _job_with_meta(tmp_path / "b", None, steps=[_rt_step(), _step("submit")], reward=0.0)
@@ -559,7 +566,7 @@ def test_replicate_meta_requires_same_setup_different_seed_root():
 def test_s0r_is_s0_again_for_strategy_and_is_a_non_tool_arm(tmp_path):
     assert run.expected_arm_strategy_json("S0r") == run.expected_arm_strategy_json("S0")
     assert run.EDIT_ORIGINS["S0r"] is None
-    _job_with_meta(tmp_path / "a", real_meta(calls=1), steps=[_step("submit")], reward=0.0)
+    _job_with_meta(tmp_path / "a", real_meta(calls=1), gate=None, steps=[_step("submit")], reward=0.0)
     v = run.classify({**run.extract_evidence(tmp_path / "a", 0), "arm": "S0r"})
     assert v["anomaly"] == "run_tests_in_s0_arm"
     assert run.MAX_PAIRED_BLOCK_TASKS == 1 and run.MAX_REPLICATE_CHUNK_TASKS == 3
@@ -746,3 +753,21 @@ def test_chunk_row_has_no_flag_for_the_verifiers_own_test_file(tmp_path):
     row = summary["rows"][0]
     assert row["class"] == "FAIL" and row["workspace_flagged"] == [] and not row["needs_review"]
     assert row["verifier_artifacts"]["test_files"] == 1 and row["verifier_artifacts"]["cache_files"] == 2
+
+
+def test_paired_table_reports_forced_versus_voluntary_tool_use_and_gate_exits():
+    r0 = _rows_s0(["FAIL"] * 6)
+    gate = lambda refusals, exit_: {"enabled": True, "refusals": refusals, "exit": exit_,
+                                    "run_tests_successes_at_submit": 1 if exit_ == "satisfied" else 0}
+    use = [("forced", 1, 1, "satisfied"), ("voluntary", 1, 0, "satisfied"), ("none", 0, 3, "refusal_limit"),
+           ("forced", 2, 2, "satisfied"), ("none", 0, 0, "tool_unavailable"), ("voluntary", 3, 0, "satisfied")]
+    r1 = [_row(t, "S1", "FAIL", run_tests_use=u, run_tests_successes=s, submit_refusals=ref,
+               submit_gate=gate(ref, ex)) for t, (u, s, ref, ex) in zip(SAMPLE, use)]
+    res = paired.paired_summary(r0, r1, planned_ids=SAMPLE)
+    tu = res["s1_tool_use"]
+    assert tu["tool_use_counts"] == {"forced": 2, "voluntary": 2, "none": 2}
+    assert tu["forced_tasks"] == ["t-b", "t-e"] and tu["voluntary_tasks"] == ["t-c", "t-g"]
+    assert tu["tasks_without_a_successful_run"] == ["t-d", "t-f"] and tu["submit_refusals_total"] == 6
+    assert tu["gate_exit_counts"] == {"refusal_limit": 1, "satisfied": 4, "tool_unavailable": 1}
+    md = paired.markdown_table(res)
+    assert "S1 tool use (successes / submit refusals / gate exit)" in md and "forced (1 / 1 / satisfied)" in md

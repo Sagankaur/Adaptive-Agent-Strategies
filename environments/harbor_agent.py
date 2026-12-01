@@ -97,7 +97,8 @@ def run_tests_tool_definition(config: RunTestsConfig) -> dict[str, Any]:
         "function": {
             "name": RUN_TESTS_TOOL_NAME,
             "description": (
-                "Run the task's checking tests against your current solution. Returns exit code and only the last "
+                "Run the task's checking tests against your current solution (call it at least once before submit). "
+                "Returns exit code and only the last "
                 f"{config.tail_chars} characters of the test output. At most {config.max_calls} calls per task; "
                 f"each call uses one step, counts against your time and has a {config.timeout_s} s time limit."
             ),
@@ -200,6 +201,14 @@ class HarborContextGuardStop(RuntimeError):
         self.output_cap = output_cap
         self.margin = margin
         self.context_limit = context_limit
+
+
+SUBMIT_GATE_MAX_REFUSALS = 3
+SUBMIT_GATE_MIN_STEPS_LEFT = 4  # below this many remaining steps a refusal would only waste the budget
+SUBMIT_REFUSAL_TEXT = (
+    "Submit refused: this strategy requires you to call the run_tests tool at least once on your current solution "
+    "before submitting. Call run_tests now, then submit again."
+)
 
 
 class HarborRunTestsCleanupError(RuntimeError):
@@ -462,6 +471,10 @@ class HarborStrategyAgent(BaseAgent):
             list(_TOOLS) if rt_config is None else [*_TOOLS, run_tests_tool_definition(rt_config)]
         )
         self._tools_sha256 = hashlib.sha256(json.dumps(self._tools, sort_keys=True).encode()).hexdigest()
+        # Submit gate (only when the strategy has the RUN_TESTS_TOOL check): see _submit_gate.
+        self._submit_refusals = 0
+        self._gate_exit: str | None = None
+        self._gate_successes: int | None = None
         if not hasattr(self, "prompt_token_counter"):
             self.prompt_token_counter: PromptTokenCounter | None = None
         self._started = time.monotonic()
@@ -480,6 +493,12 @@ class HarborStrategyAgent(BaseAgent):
                 "aas_provider_retries": self._provider_retries,
                 "aas_tools_sha256": self._tools_sha256,
                 "aas_run_tests": None if self._run_tests is None else self._run_tests.summary(),
+                "aas_submit_refusals": self._submit_refusals,
+                "aas_submit_gate": {
+                    "enabled": self._run_tests is not None, "refusals": self._submit_refusals,
+                    "exit": self._gate_exit, "run_tests_successes_at_submit": self._gate_successes,
+                    "max_refusals": SUBMIT_GATE_MAX_REFUSALS,
+                },
                 "aas_verifier_purge": self._purge_summary(),
                 "aas_pre_verifier_kill": summarize_kill(getattr(self, "_kill", None)),
             }
@@ -628,6 +647,20 @@ class HarborStrategyAgent(BaseAgent):
                 if call.name == "submit":
                     if not isinstance(args.get("answer"), str):
                         raise HarborAgentProtocolError(f"submit call {call.id!r} requires a string answer")
+                    if self._run_tests is not None:
+                        allow, reason = self._submit_gate(
+                            strategy, max_steps, strategy.budget.max_wall_s - (time.monotonic() - self._started))
+                        if not allow:
+                            self._submit_refusals += 1
+                            self._write_step(response, "submit_refused", call.id, "submit refused: run_tests required", 126,
+                                             args, extra={"submit_gate": {"refusals": self._submit_refusals}})
+                            messages.append({"role": "tool", "tool_call_id": call.id,
+                                             "content": f"exit=126\n{SUBMIT_REFUSAL_TEXT}"})
+                            self._step_index += 1
+                            if self._step_index >= max_steps:
+                                return
+                            continue
+                        self._gate_exit, self._gate_successes = reason, self._run_tests.successes()
                     check_budget = (
                         len([c for c in strategy.verification.checks if c != Check.RUN_TESTS_TOOL])
                         if strategy.verification.verification_required
@@ -774,6 +807,35 @@ class HarborStrategyAgent(BaseAgent):
                 self._write_step(None, "model_retry", None, "provider_retry:peg_native_format_500", None,
                                  extra={"provider_retry": {"attempt": attempts, "max": self._provider_retry_max}})
                 model.timeout_s = min(model.timeout_s, strategy.budget.max_wall_s - elapsed)
+
+    def _submit_gate(self, strategy: Strategy, max_steps: int, remaining_wall_s: float) -> tuple[bool, str]:
+        """Enforced-in-code form of the RUN_TESTS_TOOL check: (allow submit, reason).
+
+        A submit is refused until run_tests has SUCCESSFULLY run once (the tests ran and returned a pytest summary,
+        pass or fail alike). Exits that allow the submit so the gate can neither deadlock nor waste the budget, checked
+        in this order: ``satisfied``; ``tool_unavailable`` (a started call failed for a non-refusal reason, e.g.
+        upload or workspace_too_large); ``cap_reached`` (no run_tests calls left); ``wall_low`` (less than the tool's
+        MIN_REMAINING_WALL_S remains, so a call would be refused); ``steps_low`` (fewer than 4 steps left);
+        ``refusal_limit`` (3 refusals already). The refusal text names the required action and no test content.
+        """
+        from environments.run_tests_tool import MIN_REMAINING_WALL_S
+
+        tool = self._run_tests
+        assert tool is not None
+        successes = tool.successes()
+        if successes >= 1:
+            return True, "satisfied"
+        if tool.tool_failed():
+            return True, "tool_unavailable"
+        if tool.calls >= tool.config.max_calls:
+            return True, "cap_reached"
+        if remaining_wall_s < MIN_REMAINING_WALL_S:
+            return True, "wall_low"
+        if max_steps - self._step_index < SUBMIT_GATE_MIN_STEPS_LEFT:
+            return True, "steps_low"
+        if self._submit_refusals >= SUBMIT_GATE_MAX_REFUSALS:
+            return True, "refusal_limit"
+        return False, "refused"
 
     async def _run_tests_call(self, environment: Any, strategy: Strategy) -> tuple[str, int | None, dict[str, Any]]:
         assert self._run_tests is not None

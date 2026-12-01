@@ -105,6 +105,7 @@ def test_s1_is_a_typed_edit_of_s0_with_provenance():
     edit = b.changelog[0]
     assert (edit.op, edit.path, edit.value) == ("add", "/verification/checks/-", "run_tests_tool")
     assert edit.diagnosis_ids == [] and "not agent-proposed" in edit.rationale  # hand-written, labelled as such
+    assert "enforce" in edit.rationale
     diff = a.diff(b)
     assert list(diff) == ["verification"] and len(diff["verification"]) == 1
     assert b.verification.checks == [Check.RUN_VISIBLE_TESTS, Check.RUN_TESTS_TOOL]
@@ -216,13 +217,13 @@ def test_s1_requires_every_frozen_setting(tmp_path, missing):
 
 def test_prompt_token_counter_sees_the_s1_tool_list(tmp_path):
     seen = []
-    model = _ScriptedModel([_response("c", "submit", {"answer": "x"}, 1)])
+    model = _ScriptedModel([_response("c0", "run_tests", {}, 1), _response("c", "submit", {"answer": "x"}, 2)])
     agent = _agent(tmp_path, s1_run_tests(), model,
                    {**_rt_env(tmp_path), "AAS_MAX_OUTPUT_TOKENS": "100", "AAS_CONTEXT_LIMIT": "5000"})
     agent.prompt_token_counter = lambda m, tools, cap: seen.append([t["function"]["name"] for t in tools]) or 10
     go, _ = _run(agent, AgentEnv(run_stdout=PYTEST_OUT))
     asyncio.run(go())
-    assert seen == [["terminal", "submit", "run_tests"]]
+    assert seen == [["terminal", "submit", "run_tests"]] * 2
 
 
 # ------------------------------------------------------------------ retry against a fake server
@@ -372,3 +373,130 @@ def test_scripted_probe_agent_runs_the_real_tool_path_in_s1_only(tmp_path):
         assert meta["aas_outcome"] == "submitted" and meta["aas_pre_verifier_kill"]["status"] == "killed_clean"
         assert (meta["aas_run_tests"] or {"calls": 0})["calls"] == calls
         assert agent.name() == "aas-run-tests-probe"
+
+
+# ------------------------------------------------------------------ enforced submit gate (S1 only)
+NO_SUMMARY_OUT = "collected 0 items\n\naas_rt_status=ran\naas_rt_rc=2\n"  # tests ran but no pytest summary line
+
+
+def _gate_run(tmp_path, responses, env, *, strategy=None, env_extra=None, **strategy_kw):
+    model = _ScriptedModel(responses)
+    agent = _agent(tmp_path, strategy or s1_run_tests(), model, {**_rt_env(tmp_path), **(env_extra or {})},
+                   **strategy_kw)
+    go, context = _run(agent, env)
+    asyncio.run(go())
+    return model, context.metadata
+
+
+def _sub(i):
+    return _response(f"s{i}", "submit", {"answer": "x"}, i)
+
+
+def _rt(i):
+    return _response(f"r{i}", "run_tests", {}, i)
+
+
+def test_gate_refuses_an_immediate_submit_then_accepts_after_a_successful_run(tmp_path):
+    model, meta = _gate_run(tmp_path, [_sub(1), _rt(2), _sub(3)], AgentEnv(run_stdout=PYTEST_OUT), max_steps=20)
+    refusal = model.requests[1][-1]
+    assert refusal["role"] == "tool" and refusal["content"].startswith("exit=126\n") and "run_tests" in refusal["content"]
+    assert SECRET_TEST_TEXT not in refusal["content"]  # tells the model what to do, reveals no test content
+    rows = _rows(tmp_path)
+    assert [r["action"] for r in rows] == ["submit_refused", "run_tests", "check:run_visible_tests", "submit"]
+    assert [r["step"] for r in rows] == [0, 1, 2, 3]  # the refusal and the forced call each cost a step
+    assert meta["aas_submit_refusals"] == 1
+    assert meta["aas_submit_gate"] == {"enabled": True, "refusals": 1, "exit": "satisfied",
+                                       "run_tests_successes_at_submit": 1, "max_refusals": 3}
+    assert meta["aas_run_tests"]["successes"] == 1 and meta["aas_outcome"] == "submitted"
+
+
+def test_gate_not_triggered_when_the_model_tests_voluntarily_first(tmp_path):
+    _, meta = _gate_run(tmp_path, [_rt(1), _sub(2)], AgentEnv(run_stdout=PYTEST_OUT), max_steps=20)
+    assert meta["aas_submit_refusals"] == 0 and meta["aas_submit_gate"]["exit"] == "satisfied"
+
+
+def test_a_failing_test_result_counts_as_a_successful_run(tmp_path):
+    # PYTEST_OUT is "1 failed, 5 passed": pass or fail alike satisfies the gate
+    _, meta = _gate_run(tmp_path, [_rt(1), _sub(2)], AgentEnv(run_stdout=PYTEST_OUT), max_steps=20)
+    assert meta["aas_run_tests"]["successes"] == 1 and meta["aas_run_tests"]["last"]["failed"] == 1
+
+
+def test_gate_exit_cap_reached_without_a_successful_run(tmp_path):
+    # two calls (the cap) return no pytest summary: no success, no calls left, so the submit is allowed
+    model, meta = _gate_run(tmp_path, [_rt(1), _rt(2), _sub(3)], AgentEnv(run_stdout=NO_SUMMARY_OUT),
+                            env_extra={"AAS_RUN_TESTS_MAX_CALLS": "2"}, max_steps=20)
+    assert meta["aas_run_tests"]["successes"] == 0 and meta["aas_submit_refusals"] == 0
+    assert meta["aas_submit_gate"]["exit"] == "cap_reached" and meta["aas_submit_gate"]["run_tests_successes_at_submit"] == 0
+
+
+def test_gate_exit_wall_low(tmp_path):
+    from environments.run_tests_tool import MIN_REMAINING_WALL_S
+
+    _, meta = _gate_run(tmp_path, [_sub(1)], AgentEnv(run_stdout=PYTEST_OUT), max_steps=20,
+                        max_wall_s=MIN_REMAINING_WALL_S - 1)
+    assert meta["aas_submit_gate"]["exit"] == "wall_low" and meta["aas_submit_refusals"] == 0
+
+
+def test_gate_exit_tool_unavailable(tmp_path):
+    _, meta = _gate_run(tmp_path, [_rt(1), _sub(2)], AgentEnv(run_stdout=PYTEST_OUT, upload=False), max_steps=20)
+    assert meta["aas_run_tests"]["unavailable"] == 1 and meta["aas_submit_gate"]["exit"] == "tool_unavailable"
+    assert meta["aas_submit_refusals"] == 0
+
+
+def test_gate_exit_refusal_limit_after_three_refusals(tmp_path):
+    model, meta = _gate_run(tmp_path, [_sub(1), _sub(2), _sub(3), _sub(4)], AgentEnv(run_stdout=PYTEST_OUT),
+                            max_steps=20)
+    assert meta["aas_submit_refusals"] == 3 and meta["aas_submit_gate"]["exit"] == "refusal_limit"
+    assert meta["aas_submit_gate"]["run_tests_successes_at_submit"] == 0 and meta["aas_outcome"] == "submitted"
+    assert [r["action"] for r in _rows(tmp_path)].count("submit_refused") == 3
+
+
+def test_gate_exit_steps_low_so_the_gate_cannot_waste_the_last_steps(tmp_path):
+    _, meta = _gate_run(tmp_path, [_sub(1)], AgentEnv(run_stdout=PYTEST_OUT), max_steps=3)
+    assert meta["aas_submit_gate"]["exit"] == "steps_low" and meta["aas_submit_refusals"] == 0
+
+
+def test_s0_is_unaffected_by_the_gate(tmp_path):
+    model, meta = _gate_run(tmp_path, [_sub(1)], AgentEnv(run_stdout=PYTEST_OUT), strategy=s0(),
+                            env_extra={}, max_steps=20)
+    assert meta["aas_outcome"] == "submitted" and meta["aas_submit_refusals"] == 0
+    assert meta["aas_submit_gate"] == {"enabled": False, "refusals": 0, "exit": None,
+                                       "run_tests_successes_at_submit": None, "max_refusals": 3}
+    assert "submit_refused" not in [r["action"] for r in _rows(tmp_path)]
+    assert [t["function"]["name"] for t in model.tools] == ["terminal", "submit"]
+
+
+def test_gate_metadata_through_the_real_classifier_and_row(tmp_path):
+    import importlib.util
+    import sys
+
+    path = Path(__file__).resolve().parents[1] / "docs" / "cluster" / "aider-pilot" / "06_run_pilot.py"
+    spec = importlib.util.spec_from_file_location("aas_run_pilot_06_gate", path)
+    run = importlib.util.module_from_spec(spec)
+    sys.modules["aas_run_pilot_06_gate"] = run
+    spec.loader.exec_module(run)
+    from tests.test_aider_pilot_runner import make_job
+
+    cases = {"forced": [_sub(1), _rt(2), _sub(3)], "voluntary": [_rt(1), _sub(2)]}
+    rows = {}
+    for name, responses in cases.items():
+        sub = tmp_path / name
+        sub.mkdir()
+        _, meta = _gate_run(sub, list(responses), AgentEnv(run_stdout=PYTEST_OUT), max_steps=20)
+        jobs = sub / "jobs"
+        make_job(jobs, steps=[{"action": "submit", "seed": 1}], reward=1.0)
+        result = next(jobs.glob("*/*/result.json"))
+        data = json.loads(result.read_text())
+        data["agent_result"]["metadata"].update({k: meta[k] for k in ("aas_run_tests", "aas_submit_gate",
+                                                                      "aas_submit_refusals")})
+        result.write_text(json.dumps(data))
+        ev = {**run.extract_evidence(jobs, 0), "arm": "S1"}
+        verdict = run.classify(ev)
+        assert verdict["class"] == "PASS", verdict
+        rows[name] = run.sanitized_row("t-b", 0, ev, verdict, trials=1, attempt_index=0, measured_wall_s=1.0)
+    assert rows["forced"]["run_tests_use"] == "forced" and rows["forced"]["submit_refusals"] == 1
+    assert rows["voluntary"]["run_tests_use"] == "voluntary" and rows["voluntary"]["submit_refusals"] == 0
+    assert rows["forced"]["submit_gate"]["exit"] == "satisfied" and rows["forced"]["run_tests_successes"] == 1
+    # no successful run and 3 refusals: tool use is "none", still scored by the verifier
+    assert run.run_tests_use({"successes": 0}, {"enabled": True, "refusals": 3}) == "none"
+    assert run.run_tests_use(None, {"enabled": False}) is None

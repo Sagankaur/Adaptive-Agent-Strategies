@@ -310,12 +310,23 @@ class RunTestsTool:
     records: list[dict[str, Any]] = field(default_factory=list)
     scratch_factory: Callable[[], str] = new_scratch_path
 
+    def successes(self) -> int:
+        """Calls where the tests ran AND returned a pytest summary (pass or fail alike); refused, timed-out,
+        unavailable and summary-less calls do not count."""
+        return sum(1 for r in self.records
+                   if r["outcome"] == "ran" and r.get("summary_found") and not r.get("timed_out"))
+
+    def tool_failed(self) -> bool:
+        """True if a call that was allowed to start failed to run the tests for a reason other than a refusal
+        (staging, upload, setup such as workspace_too_large, exec error): the tool is then treated as unavailable."""
+        return any(r["outcome"] not in ("ran", "refused_cap", "refused_time") for r in self.records)
+
     def summary(self) -> dict[str, Any]:
         """Counts only; published in context.metadata['aas_run_tests']."""
         ran = [r for r in self.records if r["outcome"] == "ran"]
         touched = [r for r in self.records if r.get("cleanup_ok") is not None]
         return {
-            "calls": self.calls, "ran": len(ran),
+            "calls": self.calls, "ran": len(ran), "successes": self.successes(),
             "refused_cap": sum(1 for r in self.records if r["outcome"] == "refused_cap"),
             "refused_time": sum(1 for r in self.records if r["outcome"] == "refused_time"),
             "unavailable": sum(1 for r in self.records if r["outcome"] not in ("ran", "refused_cap", "refused_time")),

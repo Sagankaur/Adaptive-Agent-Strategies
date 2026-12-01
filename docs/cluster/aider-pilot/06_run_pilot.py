@@ -335,7 +335,7 @@ def extract_evidence(jobs_dir: Path, harbor_exit_code: int) -> dict[str, Any]:
         "unexpected_verifier_files": [], "verifier_purge": None, "verifier_purge_file": None,
         "pre_verifier_kill": None, "verifier_summary_lines": 0, "reward_file_nonfinite": False,
         "verifier_dir_dev": None, "verifier_dir_ino": None, "verifier_dir_realpath": None,
-        "run_tests_meta": None, "provider_retries_meta": None, "arm": None,
+        "run_tests_meta": None, "provider_retries_meta": None, "arm": None, "submit_gate_meta": None,
     }
     job_roots = [p for p in jobs_dir.iterdir() if p.is_dir()] if jobs_dir.is_dir() else []
     trial_files: list[Path] = []
@@ -378,6 +378,8 @@ def extract_evidence(jobs_dir: Path, harbor_exit_code: int) -> dict[str, Any]:
             evidence["pre_verifier_kill"] = kill_md if isinstance(kill_md, dict) else None
             rt_md, retry_md = meta.get("aas_run_tests"), meta.get("aas_provider_retries")
             evidence["run_tests_meta"] = rt_md if isinstance(rt_md, dict) else None
+            gate_md = meta.get("aas_submit_gate")
+            evidence["submit_gate_meta"] = gate_md if isinstance(gate_md, dict) else None
             evidence["provider_retries_meta"] = retry_md if isinstance(retry_md, int) else None
         if isinstance(agent_result, dict):
             evidence["agent_tokens_reported"] = sum(
@@ -489,6 +491,13 @@ def classify(ev: dict[str, Any], server_alive: bool | None = None) -> dict[str, 
         # Pilot 2: the run_tests tool leaves no copy of the tests behind (agent verified deletion and scanned for residue).
         # Metadata in result.json is authoritative; the step log in /logs/agent is agent-writable and only descriptive.
         rt_meta, arm = ev.get("run_tests_meta"), ev.get("arm")
+        gate = ev.get("submit_gate_meta")
+        if arm in ("S0", "S0r") and isinstance(gate, dict) and (gate.get("enabled") or gate.get("refusals")):
+            return out("UNSCORED_PROTOCOL", 1, f"submit gate active in the {arm} arm", review=True,
+                       anomaly="submit_gate_in_s0_arm")
+        if arm == "S1" and not (isinstance(gate, dict) and gate.get("enabled") is True):
+            return out("UNSCORED_PROTOCOL", 1, "no enabled submit-gate record in the trial result metadata", review=True,
+                       anomaly="submit_gate_record_missing")
         if arm in ("S0", "S0r") and (rt_meta is not None or ev.get("run_tests_calls")):
             return out("UNSCORED_PROTOCOL", 1, f"run_tests activity recorded in the {arm} arm", review=True,
                        anomaly="run_tests_in_s0_arm")
@@ -560,6 +569,17 @@ def classify(ev: dict[str, Any], server_alive: bool | None = None) -> dict[str, 
     return out("UNSCORED_PROTOCOL", 6, f"default: no reward, exception={exc}, last_action={ev.get('last_action')}")
 
 
+def run_tests_use(rt_meta: dict[str, Any] | None, gate: dict[str, Any] | None) -> str | None:
+    """S1 tool use for one trial: ``none`` (no successful run), ``forced`` (a submit was refused at least once and a
+    successful run exists: the model first tried to submit without testing), ``voluntary`` (a successful run and no
+    refusal: it tested before its first submit attempt). ``None`` when the arm has no tool."""
+    if not isinstance(rt_meta, dict) or not isinstance(gate, dict) or not gate.get("enabled"):
+        return None
+    if not rt_meta.get("successes"):
+        return "none"
+    return "forced" if gate.get("refusals") else "voluntary"
+
+
 RUN_TESTS_ROW_KEYS = (
     "run_tests_calls", "run_tests_ran", "run_tests_refused", "run_tests_unavailable", "run_tests_timeouts",
     "run_tests_first_passed", "run_tests_first_failed", "run_tests_last_passed", "run_tests_last_failed",
@@ -596,6 +616,10 @@ def sanitized_row(
         "provider_retries": ev.get("provider_retries", 0),
         "run_tests": {k: ev.get(k) for k in RUN_TESTS_ROW_KEYS},
         "run_tests_meta": ev.get("run_tests_meta"),
+        "submit_gate": ev.get("submit_gate_meta"),
+        "run_tests_successes": (ev.get("run_tests_meta") or {}).get("successes"),
+        "submit_refusals": (ev.get("submit_gate_meta") or {}).get("refusals"),
+        "run_tests_use": run_tests_use(ev.get("run_tests_meta"), ev.get("submit_gate_meta")),
     }
     row.update(extra or {})
     return row
